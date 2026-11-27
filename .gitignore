@@ -44,3 +44,5 @@ result
 result-*
 
 .vscode
+# Python bytecode from `make test-door`.
+__pycache__/

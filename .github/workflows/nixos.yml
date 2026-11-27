@@ -8,7 +8,7 @@ on:
       - flake.nix
       - flake.lock
       - hosts/**
-      - stacks/backup/run.sh
+      - stacks/** # compose files, run.sh and the secrets sops-nix reads are all in the build
       - .github/workflows/nixos.yml
   push:
     branches: [main]
@@ -16,7 +16,7 @@ on:
       - flake.nix
       - flake.lock
       - hosts/**
-      - stacks/backup/run.sh
+      - stacks/** # compose files, run.sh and the secrets sops-nix reads are all in the build
       - .github/workflows/nixos.yml
 
 permissions:

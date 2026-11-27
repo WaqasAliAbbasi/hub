@@ -1,6 +1,6 @@
-# The hub box on NixOS. Phase 1 of docs/nixos-migration.md: parity with what
-# cloud-init.yml + ops/ give the Ubuntu box today, and nothing more. The deploy door,
-# sops-nix, comin and the platform stacks arrive in Phase 2.
+# The hub box on NixOS (docs/nixos-migration.md). Phase 1 gave parity with what
+# cloud-init.yml + ops/ give the Ubuntu box; Phase 2 adds sops-nix and the platform
+# stacks, then the deploy door and comin.
 {
   config,
   lib,
@@ -29,11 +29,14 @@ let
       docker system df
     '';
   };
+
 in
 {
   imports = [
     (modulesPath + "/profiles/qemu-guest.nix")
     ./disko.nix
+    ./stacks.nix
+    ./door
   ];
 
   nixpkgs.hostPlatform = "x86_64-linux";
@@ -90,6 +93,14 @@ in
 
   services.openssh = {
     enable = true;
+    # One host key: the ed25519 one pre-generated in this repo and installed by
+    # nixos-anywhere, which sops-nix also decrypts with. No RSA key to go unpinned.
+    hostKeys = [
+      {
+        type = "ed25519";
+        path = "/etc/ssh/ssh_host_ed25519_key";
+      }
+    ];
     settings = {
       PasswordAuthentication = false;
       KbdInteractiveAuthentication = false;
@@ -115,6 +126,32 @@ in
     isSystemUser = true;
     description = "Owner of /srv/<app>/data";
   };
+
+  # Container data keeps its numeric owner on the host (FreshRSS's is 33, Postgres's
+  # 999), and NixOS hands out unpinned system ids from 999 down. So every account
+  # gets a fixed id, and none of them may be one that container data uses: otherwise
+  # a host service account could read StudentBase's database files.
+  users.users.sshd.uid = 160;
+  users.groups.sshd.gid = 160;
+  users.users.nscd.uid = 161;
+  users.groups.nscd.gid = 161;
+  users.users.systemd-oom.uid = 162;
+  users.groups.systemd-oom.gid = 162;
+  users.groups.systemd-coredump.gid = 163;
+  assertions =
+    let
+      reserved = [
+        33
+        999
+      ];
+      check =
+        kind: attrs: idOf:
+        lib.mapAttrsToList (name: v: {
+          assertion = idOf v != null && !(lib.elem (idOf v) reserved);
+          message = "${kind} ${name} needs a pinned id that isn't ${toString reserved} (container data), got ${toString (idOf v)}";
+        }) attrs;
+    in
+    check "user" config.users.users (u: u.uid) ++ check "group" config.users.groups (g: g.gid);
 
   # --------------------------------------------------------------------- docker
 
@@ -153,13 +190,38 @@ in
   systemd.tmpfiles.rules = [
     "d /srv 0755 root root -"
     "d /srv/platform 0755 root root -"
+    # backup's working directory: pg-dumps/ and last-success.
+    "d /srv/platform/backup 0700 root root -"
   ];
+
+  # -------------------------------------------------------------------- secrets
+
+  # Decrypted at activation with the box's SSH host key (as age, via ssh-to-age) into
+  # /run/secrets, which is in memory (ramfs, so not even swap): plaintext never reaches
+  # the disk. Which files the box can
+  # decrypt at all is set by .sops.yaml; terraform's tokens aren't among them.
+  sops = {
+    age.sshKeyPaths = [ "/etc/ssh/ssh_host_ed25519_key" ];
+    gnupg.sshKeyPaths = [ ]; # age only
+    defaultSopsFile = ./secrets.enc.yaml;
+
+    secrets = {
+      # The permanent age key every app's secrets are encrypted to. Only hub-deploy,
+      # running as root, reads it.
+      hub_age_key = { };
+
+      backup_env = {
+        sopsFile = ../../stacks/backup/secrets.enc.env;
+        format = "dotenv";
+        key = ""; # the whole file
+      };
+    };
+  };
 
   # ---------------------------------------------------------------- housekeeping
 
   # Nightly restic backup of every /srv/*/data, plus a pg_dumpall of any running
-  # Postgres first. Same script the Ubuntu box runs; it reads its credentials from
-  # /srv/platform/backup/.env until sops-nix takes that over in Phase 2.
+  # Postgres first. Same script the Ubuntu box runs, with its credentials from sops-nix.
   systemd.services.backup = {
     description = "Nightly restic backup of /srv/*/data to Spaces";
     requires = [ "docker.service" ];
@@ -168,7 +230,10 @@ in
       pkgs.restic
       docker
     ];
-    environment.HOME = "/root";
+    environment = {
+      HOME = "/root";
+      BACKUP_ENV_FILE = config.sops.secrets.backup_env.path;
+    };
     serviceConfig.Type = "oneshot";
     script = builtins.readFile ../../stacks/backup/run.sh;
   };

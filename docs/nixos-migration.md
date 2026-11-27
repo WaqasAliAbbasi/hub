@@ -57,14 +57,15 @@ wait for /health to report the new SHA
 ```
 
 - **No deploy keys.** CI proves which repo (and which environment) it is with GitHub's OIDC
-  token, via opkssh. Registering an app is one line in hub, e.g.
-  `studentbase = "WaqasAliAbbasi/StudentBase";`, which creates its login, binds it to that
-  repo, and limits it to `hub-deploy studentbase`. A compromised repo can't touch another app.
+  token, via opkssh. Registering an app is an entry in `hosts/hub/apps.nix` (repo, a pinned
+  uid, its hostnames), which creates its login, binds it to that repo's `production`
+  environment (deployable from `main` only), and limits it to `hub-deploy studentbase`. A compromised repo can't touch
+  another app.
 - **The hub key** is a permanent age key, created once, its private half stored here encrypted
   to you and delivered to every box by sops-nix. It is not tied to one server: rebuilds,
-  new servers and OS upgrades keep it. The box publishes its public half at
-  `https://hub.waqasali.dev/.well-known/age-recipient`; a new app copies it once into its
-  `.sops.yaml` beside your key, and never again.
+  new servers and OS upgrades keep it. Its public half is `hosts/hub/keys/hub.age.pub` in
+  this (public) repo; a new app copies it once into its `.sops.yaml` beside your key, and
+  never again.
 - **Secrets never touch CI in plaintext**, and no CI holds a decryption key. `SOPS_AGE_KEY` and
   `HUB_SSH_KEY` are deleted everywhere. You still read and edit every secret with `sops`.
 - **Image pulls** use one read-only packages token on the box (a sops secret), so a rebuilt
@@ -77,6 +78,20 @@ wait for /health to report the new SHA
 - any bind mount outside the app's own `./data`, other than `.env`
 - published `ports` (everything goes through Traefik)
 - `build:` (images only)
+- anything not on its allowlist of compose keys and Traefik labels (it allows what's
+  listed rather than refusing what's known to be bad), and in particular:
+  - Traefik routes to another app's hostnames, routers or services named outside
+    `<app>`/`<app>-*`, routes into another provider's service (`dozzle@docker`,
+    `api@internal`), `server.url` (could point at the socket proxy), `forwardauth`
+  - named volumes or networks that set their own `name`, `external` (other than `edge`)
+    or driver options
+  - bind mounts that nest (a container could swap a subdirectory for a symlink to `/`),
+    counting the running release's, or that are already symlinks
+  - `env_file` other than `.env`, `include`, `extends`; `COMPOSE_*`/`DOCKER_*` in secrets
+  - no `security_opt: [no-new-privileges:true]`
+
+The checks run on `docker compose config` output (compose's own reading of the file);
+tests in `hosts/hub/door/` cover every refusal and run in the Nix build.
 
 It fails closed, and the running release keeps serving.
 
@@ -133,12 +148,17 @@ can decrypt the hub key and platform secrets on first boot. Then, in order:
   design: apps are plain images, so the exit is cheap.
 - **Releases are mandatory twice a year.** Each is supported ~7 months (26.05 until
   2026-12-31) and removes options (26.05 removed 355). Read the release notes; expect fixes.
+- **Slow iteration** (the build runs x86 under emulation). `make test-door` (~2s),
+  `make check` (evaluate only, ~3s) and `make show UNIT=…`/`ETC=…` (read a generated file
+  back, no build) cover most edits; `make build` (~20s once deps are cached) before
+  pushing.
 - **AI writes Nix less reliably than shell.** Mitigated by looking options up in the pinned
   nixpkgs itself (`bin/nix eval` of `options.<path>`: type, default, description, which
   module declares it), evaluating and building locally with `bin/nix`, and a full build in CI
   before anything merges.
-- **opkssh's GitHub Actions support** was read from a mirror of its docs. Verify against the
-  official repo in Phase 2; the fallback is per-app SSH keys bound by forced command.
+- **opkssh's GitHub Actions support** is confirmed in the official repo (Phase 2), but three
+  details aren't documented (see that item). The fallback is per-app SSH keys bound by
+  forced command.
 - **`hub-deploy` is our own security-critical code.** Its pieces are established (forced
   commands as Dokku and gitolite use them, a one-command sudo rule, rules that mirror the
   Kubernetes Pod Security Standards), but the combination isn't a product. Keep it small;
@@ -222,20 +242,73 @@ can decrypt the hub key and platform secrets on first boot. Then, in order:
       `bin/nix build` (2026-11-27, 2m42s cold).
 - [ ] `system.stateVersion` = the release the box is first installed with (set to 26.05; if
       the install happens on 26.11, change it before installing). Never change it after.
-- [x] CI: `.github/workflows/nixos.yml` builds the whole system on every PR. Runs once pushed.
+- [x] CI: `.github/workflows/nixos.yml` builds the whole system on every PR. First run passed
+      on 2026-11-27 (`cc3eb8d`), building the identical derivation as the local build.
 
 ### Phase 2: Platform, door, secrets (nothing on the box changes)
 
-- [ ] Pre-generate the new box's host key and the hub key; commit both encrypted to you; add
+- [x] Pre-generate the new box's host key and the hub key; commit both encrypted to you; add
       the hub key's recipient to `.sops.yaml` here and in every app repo with secrets;
-      `sops updatekeys`. (Harmless to the old flow: CI's key still decrypts.)
-- [ ] Serve the hub key's public half at `/.well-known/age-recipient`.
-- [ ] Platform stacks as systemd units; their secrets via sops-nix (replaces `make sync`/`up`).
-- [ ] Verify opkssh's GitHub Actions support against its official repo, and whether nixpkgs
-      packages it.
-- [ ] The door: the app registry (name → repo), a login per app bound to its repo by opkssh,
+      `sops updatekeys`. (Harmless to the old flow: CI's key still decrypts.) Done
+      2026-11-28:
+      - Host key: `hosts/hub/ssh_host_ed25519_key.enc` (binary, **you only**; nixos-anywhere
+        installs it), public half `hosts/hub/keys/ssh_host_ed25519_key.pub`, as age
+        `age1awx5x…`.
+      - Hub key: `hub_age_key` in `hosts/hub/secrets.enc.yaml`, encrypted to you + the box's
+        host key (its own `.sops.yaml` rule; platform secrets join it). Public half
+        `age1s7dnd…` in `hosts/hub/keys/hub.age.pub`.
+      - Recipient added to hub's `^projects/` rule, StudentBase's `.sops.yaml`, and a new
+        `.sops.yaml` in life (it had none; recipients were only in the file). woodshed has
+        no secrets.
+      - Checked: values unchanged after `updatekeys`; the host key, converted with
+        `ssh-to-age` as sops-nix does, decrypts the hub key and nothing laptop-only; the hub
+        key decrypts StudentBase's and life's secrets. Plaintext copies deleted.
+- [x] ~~Serve the hub key's public half at `/.well-known/age-recipient`.~~ Dropped 2026-11-28:
+      Traefik can't serve a file, so it would need a container of its own to say what the
+      public repo already says.
+- [x] Platform stacks as systemd units; their secrets via sops-nix (replaces `make sync`/`up`).
+      Done 2026-11-28, builds; first real run is rehearsal.
+      - `hosts/hub/stacks.nix`: a `stack-<name>` unit per `stacks/<name>/compose.yml`
+        (traefik, dozzle), run straight from a store copy that leaves out ciphertext and
+        templates. A change reloads (`up -d` recreates only what changed); removing a
+        stack runs `down`. `wants` Docker rather than `requires` it, so a Docker restart
+        doesn't take the stack down.
+      - sops-nix decrypts the box's own secrets into `/run/secrets` (ramfs):
+        `hub_age_key`, `traefik_admin_users` (restarts Traefik when it changes),
+        `backup_env`. `.sops.yaml` sends `stacks/**` secrets to the box as well as you;
+        terraform's and the host key's stay yours alone.
+      - The compose files and `run.sh` are shared with the old box unchanged in
+        behaviour: the secret paths are `${ADMIN_USERS_FILE:-./admin-users}` and
+        `${BACKUP_ENV_FILE:-./.env}`, and only the NixOS units set them.
+      - sshd has only the ed25519 host key (no unpinned RSA one); CI rebuilds on any
+        change under `stacks/`.
+- [x] Verify opkssh's GitHub Actions support against its official repo, and whether nixpkgs
+      packages it (2026-11-28). Supported and listed as tested (`docs/github-actions.md`):
+      `opkssh login github` with `id-token: write`, no browser. Server: provider line
+      `https://token.actions.githubusercontent.com github oidc`, and an `auth_id` line per app
+      matching the token's `sub` (e.g. `repo:OWNER/REPO:ref:refs/heads/main`, Go globs).
+      nixpkgs 26.05 has **0.14.0**; upstream is 0.20.0, so package it ourselves (or overlay
+      the version) rather than run something six releases behind. Not documented, so prove
+      in rehearsal: (a) an `environment:production` `sub` matches exactly, (b) the `github`
+      client-id column vs. the token's `aud`, (c) sshd's `ForceCommand` in a `Match User`
+      block still applies to opkssh logins (it should: sshd applies it whatever the auth
+      method).
+- [x] The door, 2026-11-28 (`hosts/hub/door/`, `hosts/hub/apps.nix`); builds, first real
+      run is rehearsal. opkssh 0.20.0 packaged (eight client-side agent tests skipped: the
+      sandbox's temp path is too long for a unix socket). Every account's uid is pinned and
+      an assertion keeps 33 and 999 free. Left: retiring. Needs in
+      the apps (done 2026-11-28): a `production` environment in StudentBase, life, woodshed
+      and hub, deployable from `main` only (StudentBase's empty 2020 `Production` was
+      deleted first: names ignore case); `environment: production` on `deploy.yml`'s job;
+      StudentBase's routers renamed `sb-*` → `studentbase-*`.
+- [x] GHCR read token (2026-11-28): `ghcr_token` in `hosts/hub/secrets.enc.yaml`, a
+      **classic** token with only `read:packages` (GHCR doesn't take fine-grained ones; no
+      API can mint either, so it's made by hand), no expiry. Checked: those are its only
+      scopes, and it lists tags of the private life and StudentBase images. The
+      `ghcr-auth` unit writes `/var/lib/hub-deploy/docker/config.json` from it at boot.
+- [ ] ~~The door: the app registry (name → repo), a login per app bound to its repo by opkssh,
       `hub-deploy` and its sudo rules, sshd restrictions, the policy check, per-app locks,
-      `.release` kept per app. GHCR read token as a sops secret.
+      `.release` kept per app. GHCR read token as a sops secret.~~ Split as above.
 - [ ] Retiring through the door: `hub-deploy --retire` (stop, delete the decrypted `.env`,
       archive to `/srv/.retired/<app>-<timestamp>`, the same rules as `retire.yml`), which
       replaces `retire.yml` and its use of `HUB_SSH_KEY`.
@@ -243,7 +316,7 @@ can decrypt the hub key and platform secrets on first boot. Then, in order:
 - [ ] Backups hourly, including `/srv/*/.release`; `forget --prune` split out to daily.
 - [ ] comin; branch protection on `main`; settle signing.
 - [ ] New `deploy.yml` (build → push → opkssh → door → wait for SHA), prepared but not
-      switched on. App repos grant it `id-token: write` and a `production` environment.
+      switched on. App repos grant it `id-token: write`; the `production` environment exists.
 - [ ] `/health` reports the commit SHA in StudentBase, life and woodshed.
 
 ### Phase 3: New box (old box untouched)

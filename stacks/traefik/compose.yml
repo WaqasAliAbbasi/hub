@@ -12,7 +12,9 @@ services:
     volumes:
       - ./traefik.yml:/etc/traefik/traefik.yml:ro
       - ./dynamic:/etc/traefik/dynamic:ro
-      - ./admin-users:/etc/traefik/admin-users:ro
+      # `make sync` decrypts it to ./admin-users on the old box; on NixOS, sops-nix
+      # puts it in /run/secrets and the systemd unit sets ADMIN_USERS_FILE.
+      - ${ADMIN_USERS_FILE:-./admin-users}:/etc/traefik/admin-users:ro
       # Named volume: Traefik writes acme.json at 0600 and refuses wider permissions.
       - acme:/acme
     # Traefik joins every routable network — it is the only thing that needs to

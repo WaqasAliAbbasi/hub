@@ -6,7 +6,8 @@
 #
 # The container is x86_64 Linux like the box, so it can build the whole system, not
 # just evaluate it (on Apple silicon, through Docker's Rosetta emulation). The Nix
-# store persists in the `hub-nix` volume, so only the first run downloads much.
+# store persists in the `hub-nix` volume, so only the first run downloads much, and
+# Nix's own cache (fetched inputs) in `hub-nix-cache`.
 # `docker volume rm hub-nix` resets it, and is needed after bumping the image: the
 # volume keeps the Nix it was first created with.
 #
@@ -25,6 +26,7 @@ if [ -t 0 ] && [ -t 1 ]; then tty=-t; fi
 exec docker run --rm -i $tty \
   --platform linux/amd64 \
   -v hub-nix:/nix \
+  -v hub-nix-cache:/root/.cache \
   -v "$repo:/hub" \
   -e NIX_CONFIG=$'experimental-features = nix-command flakes\nfilter-syscalls = false' \
   "$image" sh -euc '
