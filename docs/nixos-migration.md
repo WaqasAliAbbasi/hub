@@ -334,9 +334,22 @@ can decrypt the hub key and platform secrets on first boot. Then, in order:
 - [x] Branch protection on `main` (2026-11-28): no force pushes, no deletion, signed
       commits only, admins included; no PR requirement, so direct pushes still work if
       signed. `~/.ssh/id_ed25519` is registered on GitHub as a signing key.
-- [ ] New `deploy.yml` (build → push → opkssh → door → wait for SHA), prepared but not
-      switched on. App repos grant it `id-token: write`; the `production` environment exists.
-- [ ] `/health` reports the commit SHA in StudentBase, life and woodshed.
+- [x] New deploy workflow, prepared, not switched on (2026-11-28):
+      `.github/workflows/deploy-nixos.yml`. Build → push → opkssh 0.20.0 (release binary,
+      checksum pinned) → `tar compose.yml secrets.enc.env | ssh <app>@ssh.waqasali.dev`
+      (host key pinned) → wait until `/health` reports this commit. No SSH key, no age
+      key, no GHCR login on the box. It prints the token's `sub` claim (never the token)
+      for checking the door's match. Switching an app at cutover: `deploy.yml@main` →
+      `deploy-nixos.yml@main` in its caller, plus `id-token: write` in its permissions;
+      StudentBase's `pre-deploy-service` input goes (it's `preDeploy` in `apps.nix`).
+      Checked: actionlint clean; a bundle built as the workflow builds it passes
+      `hub-deploy`'s reader and raw check. (Built on macOS, `tar` adds `._*` entries,
+      which the door refuses: `COPYFILE_DISABLE=1`.)
+- [x] `/health` reports the commit as `{"ok": true, "sha": ...}` in StudentBase, life and
+      woodshed (new there, ahead of auth), from a `GIT_SHA` build arg baked in last in
+      each Dockerfile; both deploy workflows pass it. woodshed's deploy now checks
+      `/health` rather than `/`. Checked: life and woodshed images built and queried;
+      StudentBase type-checks.
 
 ### Phase 3: New box (old box untouched)
 
