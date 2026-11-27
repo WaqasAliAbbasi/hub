@@ -13,6 +13,9 @@ has secrets, `secrets.enc.env`, still encrypted. As root, this:
      release serves, then `up -d`;
   5. keeps the release, still encrypted, in /srv/<app>/.release.
 
+As root only (see USAGE at the bottom), it also retires an app, and on a fresh
+box restores every app's data and redeploys its kept release.
+
 The policy allows only what's listed, rather than refusing what's known to be
 bad: a compose key or Traefik label nobody thought about is refused, not passed.
 It runs on `docker compose config`, compose's own reading of the file, so it
@@ -21,6 +24,7 @@ says. The raw file is checked first only for what `config` itself would act on:
 files it reads (env_file, include, extends) and the top-level shape.
 """
 
+import datetime
 import fcntl
 import io
 import json
@@ -360,10 +364,10 @@ def read_bundle(stream):
 
 
 class Deploy:
-    def __init__(self, cfg, app):
+    def __init__(self, cfg, app, spec=None):
         self.cfg = cfg
         self.app = app
-        self.spec = cfg["apps"][app]
+        self.spec = cfg["apps"][app] if spec is None else spec
         self.dir = os.path.join(cfg["srv"], app)
         self.data = os.path.join(self.dir, "data")
         # A clean environment: nothing from the caller reaches compose.
@@ -410,12 +414,16 @@ class Deploy:
             raise Refused("secrets.enc.env does not decrypt with the hub key; is it in the repo's .sops.yaml?")
         return result.stdout
 
-    def mounted_now(self):
-        """Bind sources of this app's containers as they exist right now."""
-        ids = subprocess.run(
+    def containers(self):
+        """Ids of this app's containers, running or not."""
+        return subprocess.run(
             [self.cfg["docker"], "ps", "-aq", "--filter", f"label=com.docker.compose.project={self.app}"],
             env=self.env, check=True, capture_output=True, text=True,
         ).stdout.split()
+
+    def mounted_now(self):
+        """Bind sources of this app's containers as they exist right now."""
+        ids = self.containers()
         if not ids:
             return []
         out = subprocess.run([self.cfg["docker"], "inspect", *ids], env=self.env, check=True,
@@ -498,32 +506,187 @@ class Deploy:
         os.replace(new, release)
 
 
-def main(argv):
-    with open(CONFIG_PATH) as f:
-        cfg = json.load(f)
-    if len(argv) != 2 or argv[1] not in cfg["apps"]:
-        log("usage: hub-deploy <app>")
-        return 2
-    app = argv[1]
-    # sudo pins the argument already; this catches a rule written wrongly.
-    caller = os.environ.get("SUDO_USER")
-    if caller not in (None, "root", cfg["apps"][app]["user"]):
-        log(f"{caller} may not deploy {app}")
-        return 2
+# ------------------------------------------------- root only: retire, restore, redeploy
+#
+# sudo lets an app's login run `hub-deploy <app>` and nothing else, so these are
+# reachable only as root: your own key (retire), or systemd on a fresh box.
 
+APP_NAME = re.compile(r"[a-z0-9][a-z0-9-]*")
+
+
+def retire(cfg, app):
+    """Stop an app and archive /srv/<app> to /srv/.retired/<app>-<timestamp>.
+    The same rules as the old retire.yml: only once it's gone from apps.nix (so
+    nothing can deploy it back), archived not deleted, decrypted secrets removed."""
+    if not APP_NAME.fullmatch(app) or app == "platform":
+        raise Refused(f"{app!r} is not an app name")
+    if app in cfg["apps"]:
+        raise Refused(f"{app} is still in apps.nix: merge its removal first, so nothing deploys it back")
+    d = Deploy(cfg, app, spec={})
+    if not os.path.isfile(os.path.join(d.dir, "compose.yml")):
+        raise Refused(f"{d.dir}/compose.yml not found: nothing to retire (already done?)")
+    log(f"stopping {app}")
+    # No -v: named volumes are kept, like everything else here. .env is still
+    # needed at this point, since compose won't parse a file whose env_file is missing.
+    d.run("down", "--remove-orphans")
+    if d.containers():
+        raise Refused(f"containers labelled {app} are still there after down")
+    if os.path.lexists(os.path.join(d.dir, ".env")):
+        os.remove(os.path.join(d.dir, ".env"))
+    retired = os.path.join(cfg["srv"], ".retired")
+    os.makedirs(retired, mode=0o700, exist_ok=True)
+    dest = os.path.join(retired, f"{app}-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}")
+    os.rename(d.dir, dest)
+    log(f"archived to {dest}")
+    log(f"  undo: mv {dest} {d.dir}, put it back in apps.nix, redeploy")
+    log(f"  delete: rm -rf {dest}")
+
+
+def _restic_time(t):
+    """restic prints nanoseconds; Python parses up to microseconds."""
+    m = re.fullmatch(r"(.*T\d\d:\d\d:\d\d)(?:\.(\d+))?(Z|[+-]\d\d:\d\d)", t)
+    if not m:
+        raise ValueError(f"unexpected restic time {t!r}")
+    frac = (m.group(2) or "0")[:6].ljust(6, "0")
+    tz = "+00:00" if m.group(3) == "Z" else m.group(3)
+    return datetime.datetime.fromisoformat(f"{m.group(1)}.{frac}{tz}")
+
+
+def pick_restores(snapshots, apps, srv="/srv"):
+    """For each app, the newest snapshot that holds its data. Not simply the
+    newest snapshot: the old box backed each directory up separately, so its
+    newest snapshot is one app's."""
+    picks = {}
+    for app in apps:
+        want = f"{srv}/{app}/data"
+        holding = [s for s in snapshots if want in s.get("paths", [])]
+        if holding:
+            picks[app] = max(holding, key=lambda s: _restic_time(s["time"]))
+    return picks
+
+
+def restore(cfg):
+    """A fresh box's first boot: bring back every registered app's data and
+    .release from restic. Refuses to restore over data that is already there."""
+    marker = os.path.join(cfg["srv"], ".restored")
+    if os.path.exists(marker):
+        log("already restored")
+        return
+    env = {"PATH": "/var/empty", "HOME": "/root"}
+    with open(cfg["backupEnv"]) as f:
+        for line in f:
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                key, value = line.split("=", 1)
+                env[key] = value
+    restic = cfg["restic"]
+    out = subprocess.run([restic, "snapshots", "--json", "--retry-lock", "30m"], env=env,
+                         check=True, capture_output=True, text=True).stdout
+    picks = pick_restores(json.loads(out), cfg["apps"], cfg["srv"])
+    for app in cfg["apps"]:
+        data = os.path.join(cfg["srv"], app, "data")
+        if os.path.isdir(data) and os.listdir(data):
+            raise Refused(f"{data} already has data; not restoring over it")
+    for app, snap in sorted(picks.items()):
+        log(f"restoring {app} from snapshot {snap['short_id']} ({snap['time']})")
+        includes = [arg for path in ("data", ".release")
+                    for arg in ("--include", os.path.join(cfg["srv"], app, path))]
+        # As root, restic restores numeric owners: container data keeps its uid.
+        subprocess.run([restic, "restore", snap["id"], "--target", "/", *includes], env=env, check=True)
+    for app in sorted(set(cfg["apps"]) - set(picks)):
+        log(f"no snapshot holds {app}'s data; it starts empty")
+    with open(marker, "w") as f:
+        f.write(time.strftime("%Y-%m-%dT%H:%M:%SZ\n", time.gmtime()))
+
+
+def redeploy(cfg):
+    """After a restore: deploy every app's kept release through the same door,
+    policy check included. One app failing doesn't stop the others."""
+    marker = os.path.join(cfg["srv"], ".redeployed")
+    if os.path.exists(marker):
+        log("already redeployed")
+        return 0
+    failed = []
+    for app in sorted(cfg["apps"]):
+        release = os.path.join(cfg["srv"], app, ".release")
+        if not os.path.isfile(os.path.join(release, "compose.yml")):
+            log(f"{app}: no kept release; it waits for its next CI deploy")
+            continue
+        files = {}
+        for name in BUNDLE_FILES:
+            path = os.path.join(release, name)
+            if os.path.isfile(path):
+                with open(path) as f:
+                    files[name] = f.read()
+        log(f"{app}: redeploying its kept release")
+        if with_lock(cfg, app, lambda: Deploy(cfg, app).deploy(files)) != 0:
+            failed.append(app)
+    if failed:
+        log(f"failed: {', '.join(failed)}")
+        return 1
+    with open(marker, "w") as f:
+        f.write(time.strftime("%Y-%m-%dT%H:%M:%SZ\n", time.gmtime()))
+    return 0
+
+
+def with_lock(cfg, app, fn):
+    """Run fn under the app's lock, turning failures into an exit code."""
     os.makedirs(cfg["lockDir"], mode=0o700, exist_ok=True)
     with open(os.path.join(cfg["lockDir"], f"{app}.lock"), "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         try:
-            Deploy(cfg, app).deploy(read_bundle(sys.stdin.buffer))
+            fn()
         except Refused as e:
             log(f"refused: {e}")
-            log("nothing changed; the current release is still serving")
+            log("nothing changed; whatever was running still is")
             return 2
         except subprocess.CalledProcessError as e:
-            log(f"failed: {' '.join(e.cmd[1:])} exited {e.returncode}")
+            log(f"failed: {' '.join(str(c) for c in e.cmd[1:])} exited {e.returncode}")
             return 1
     return 0
+
+
+USAGE = """usage:
+  hub-deploy <app>            deploy; stdin is a tar of compose.yml [+ secrets.enc.env]
+  hub-deploy --retire <app>   stop and archive an app already removed from apps.nix
+  hub-deploy --restore        a fresh box: restore every app's data from restic
+  hub-deploy --redeploy       a fresh box: deploy every app's kept release"""
+
+
+def main(argv):
+    with open(CONFIG_PATH) as f:
+        cfg = json.load(f)
+    args = argv[1:]
+    caller = os.environ.get("SUDO_USER")
+
+    if args[:1] in (["--retire"], ["--restore"], ["--redeploy"]):
+        if os.geteuid() != 0 or caller not in (None, "root"):
+            log("only root may do that")
+            return 2
+        if args == ["--restore"]:
+            try:
+                restore(cfg)
+            except Refused as e:
+                log(f"refused: {e}")
+                return 2
+            return 0
+        if args == ["--redeploy"]:
+            return redeploy(cfg)
+        if len(args) == 2:
+            return with_lock(cfg, args[1], lambda: retire(cfg, args[1]))
+        log(USAGE)
+        return 2
+
+    if len(args) != 1 or args[0] not in cfg["apps"]:
+        log(USAGE)
+        return 2
+    app = args[0]
+    # sudo pins the argument already; this catches a rule written wrongly.
+    if caller not in (None, "root", cfg["apps"][app]["user"]):
+        log(f"{caller} may not deploy {app}")
+        return 2
+
+    return with_lock(cfg, app, lambda: Deploy(cfg, app).deploy(read_bundle(sys.stdin.buffer)))
 
 
 if __name__ == "__main__":
