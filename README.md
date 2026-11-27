@@ -222,9 +222,10 @@ Hetzner pricing at order time.
   `--internal` network created by `make provision`), so compromising either yields
   container metadata and logs, not root on the host.
 - **`edge` is flat, so untrusted workloads get their own network.** Anything on `edge` can
-  reach anything else, and most of it authenticates nothing from inside the perimeter. The
-  assistant — an LLM with a real shell — sits alone with Traefik on `assistant` instead.
-  That bounds lateral movement, not outbound: it still reaches the whole internet.
+  reach anything else, and most of it authenticates nothing from inside the perimeter. A
+  workload that runs untrusted input (an LLM with a real shell, user-submitted code) sits
+  alone with Traefik on a network of its own instead (`docs/new-project.md`). That bounds
+  lateral movement, not outbound: it still reaches the whole internet.
 - **Backups are versioned, not immutable.** The box's readwrite Spaces key could
   `restic forget` everything; bucket versioning keeps deleted objects recoverable
   for 30 days. The same key can still purge versions via the raw S3 API — Spaces
