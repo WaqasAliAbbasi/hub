@@ -78,7 +78,7 @@ one case that does change `hub`:**
 One network per project, not a shared `untrusted` one — two quarantined workloads on the
 same bridge can reach each other, which is the property you were removing. If such a
 project needs a neighbour, route it over that neighbour's public hostname so it passes
-through that service's own auth. `../assistant` is the worked example.
+through that service's own auth.
 
 ## 2. Deploy workflow
 
