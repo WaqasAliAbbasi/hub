@@ -101,7 +101,7 @@ It fails closed, and the running release keeps serving.
 |---|---|---|
 | CI's key → `deploy` → Docker | yes, and any repo can hit any app | **no**: GitHub-verified repo, one command, one app, policy-checked |
 | Your SSH key → `root` | yes | yes, deliberately, and the only key |
-| Merge to hub `main` → comin applies it | — | branch protection; signed commits verified by comin |
+| Merge to hub `main` → comin applies it | — | comin deploys only commits signed by your key or GitHub's (so: write access through GitHub); `main` can't be force-pushed or deleted, takes only signed commits, and comin refuses anything but a fast-forward |
 | Container escape via kernel bug | `no-new-privileges` | same, plus weekly kernel patches |
 
 ### Deleting the box
@@ -111,9 +111,13 @@ nixos-anywhere installs it with the host SSH key stored here (encrypted to you),
 can decrypt the hub key and platform secrets on first boot. Then, in order:
 
 1. Platform stacks start.
-2. A `restore` unit runs `restic restore latest` if `/srv/.restored` doesn't exist. That
-   brings back every `/srv/<app>/data` **and** `/srv/<app>/.release`.
-3. A `redeploy` unit reapplies every stored release through the same door logic.
+2. `hub-restore` runs if `/srv/.restored` doesn't exist: for each app in `apps.nix`, the
+   newest snapshot holding its data (not just the newest snapshot: the old box backed
+   each directory up on its own), restoring `/srv/<app>/data` **and** `.release`. It
+   refuses to restore over data that's already there.
+3. `hub-redeploy` (once, `/srv/.redeployed`) deploys every kept release through the door,
+   policy check included. Backups don't run until the box is restored, so an empty fresh
+   box never becomes the newest snapshot.
 
 - **Planned** (stop apps → backup → delete): no data loss.
 - **Unplanned**: everything since the last backup, i.e. up to an hour.
@@ -189,8 +193,6 @@ can decrypt the hub key and platform secrets on first boot. Then, in order:
 
 ## Open decisions
 
-- **Signing on `main`** (Phase 2). Only you and Renovate merges change hub now, so signing
-  your own commits and trusting GitHub's merge key in comin is likely enough.
 - **Your own key in the Secure Enclave** (optional, Phase 0). `age-plugin-se` keeps your
   age key in the Mac's security chip behind Touch ID; the current key stays as the
   break-glass copy in Apple Passwords and leaves the disk. Check sops loads age plugins
@@ -227,8 +229,10 @@ can decrypt the hub key and platform secrets on first boot. Then, in order:
 - [x] Retired two projects. ynab-mcp was already removed upstream on 2026-11-02 (PR #1) and
       retired with `retire.yml`; its archive in `/srv/.retired` was deleted 2026-11-27.
       `/srv/assistant` (1.8 GB, nothing running) was deleted outright on 2026-11-27, not
-      archived; its last snapshot (`07bd050f`, that morning) ages out of restic retention
-      within ~3 months. README and `docs/new-project.md` no longer mention it.
+      archived; its last snapshot (`07bd050f`, that morning) does **not** age out: restic's
+      `--keep-daily 7` keeps the last 7 days *that have snapshots*, so a project that stops
+      being backed up keeps its last ones for good. `restic forget --tag assistant` (and
+      `ynab-mcp`) removes them, once you're sure. README and `docs/new-project.md` no longer mention it.
 
 ### Phase 1: The OS (nothing on the box changes)
 
@@ -309,12 +313,27 @@ can decrypt the hub key and platform secrets on first boot. Then, in order:
 - [ ] ~~The door: the app registry (name → repo), a login per app bound to its repo by opkssh,
       `hub-deploy` and its sudo rules, sshd restrictions, the policy check, per-app locks,
       `.release` kept per app. GHCR read token as a sops secret.~~ Split as above.
-- [ ] Retiring through the door: `hub-deploy --retire` (stop, delete the decrypted `.env`,
-      archive to `/srv/.retired/<app>-<timestamp>`, the same rules as `retire.yml`), which
-      replaces `retire.yml` and its use of `HUB_SSH_KEY`.
-- [ ] `restore` and `redeploy` units for a fresh box.
-- [ ] Backups hourly, including `/srv/*/.release`; `forget --prune` split out to daily.
-- [ ] comin; branch protection on `main`; settle signing.
+- [x] Retiring through the door (2026-11-28): `ssh root@<box> hub-deploy --retire <app>`,
+      for an app already removed from `apps.nix` (its login is gone with it, so this is
+      yours to run, not CI's). Same rules as `retire.yml`: `down` (volumes kept), the
+      decrypted `.env` removed, archived to `/srv/.retired/<app>-<timestamp>`.
+- [x] `hub-restore` and `hub-redeploy` units for a fresh box (2026-11-28), as in *Deleting
+      the box*. Tested: picking snapshots across both backup layouts; retire's refusals.
+- [x] Backups hourly (`run.sh backup`), retention daily (`run.sh prune`, now with
+      `--keep-hourly 24` and grouped by tags, so adding an app doesn't fork the group).
+      One snapshot of every `data`, `.release` and the pg dumps. `run.sh` with no argument
+      still does both, nightly, for the old box; a `make sync` there would also give it
+      the single-snapshot layout (harmless).
+- [x] comin (2026-11-28, `hosts/hub/comin.nix`): polls `main` every 60s and switches;
+      `testing-hub` (on top of `main`) is applied with `test`. Deploys a commit only if it
+      is signed by your SSH key (`keys/admin.pub`) or GitHub's web-flow key (decided:
+      PRs merged in the UI, and Renovate automerge later, deploy by themselves; the cost
+      is that GitHub write access is enough). Refuses non-fast-forwards (no rolling back
+      to an old signed commit). jj signs hub commits with `~/.ssh/id_ed25519` (repo
+      config, `signing.backend = "ssh"`).
+- [x] Branch protection on `main` (2026-11-28): no force pushes, no deletion, signed
+      commits only, admins included; no PR requirement, so direct pushes still work if
+      signed. `~/.ssh/id_ed25519` is registered on GitHub as a signing key.
 - [ ] New `deploy.yml` (build → push → opkssh → door → wait for SHA), prepared but not
       switched on. App repos grant it `id-token: write`; the `production` environment exists.
 - [ ] `/health` reports the commit SHA in StudentBase, life and woodshed.
@@ -357,7 +376,7 @@ Rollback: power the old box on, revert DNS and `deploy.yml`, rsync back anything
 
 - [ ] Remove the old server and `hcloud_ssh_key.hub-admin` from Terraform (`prevent_destroy`
       has to be commented out first).
-- [ ] Delete `cloud-init.yml`, `ops/`, the `sync`/`up`/`provision` make targets, CI's age
+- [ ] Delete `cloud-init.yml`, `ops/`, `retire.yml`, the `sync`/`up`/`provision` make targets, CI's age
       recipient (then `sops updatekeys`), `~/hub-ci-keys`, and the old CI key from the
       password manager.
 - [ ] Renovate: automerge weekly `flake.lock` updates once CI's build passes.

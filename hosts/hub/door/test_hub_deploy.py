@@ -298,5 +298,44 @@ class Bundle(unittest.TestCase):
                     hd.read_bundle(self.tar(entries))
 
 
+class Restore(unittest.TestCase):
+    def snap(self, id, time, *paths):
+        return {"id": id, "short_id": id, "time": time, "paths": list(paths)}
+
+    def test_newest_snapshot_holding_each_app(self):
+        snapshots = [
+            # The old box: one snapshot per directory, nightly.
+            self.snap("old-life", "2026-11-27T03:01:02.123456789+08:00", "/srv/life/data"),
+            self.snap("old-sb", "2026-11-27T03:05:00.5Z", "/srv/studentbase/data"),
+            self.snap("old-pg", "2026-11-27T03:06:00Z", "/srv/platform/backup/pg-dumps"),
+            # The NixOS box: everything at once, hourly. Newer, but without studentbase.
+            self.snap("new", "2026-11-28T10:00:00.000000001Z", "/srv/life/data", "/srv/life/.release"),
+        ]
+        picks = hd.pick_restores(snapshots, ["life", "studentbase", "woodshed"])
+        self.assertEqual({a: s["id"] for a, s in picks.items()}, {"life": "new", "studentbase": "old-sb"})
+
+    def test_timezones_compare_as_instants(self):
+        early = self.snap("a", "2026-11-27T10:00:00+08:00", "/srv/x/data")  # 02:00Z
+        late = self.snap("b", "2026-11-27T03:00:00Z", "/srv/x/data")
+        self.assertEqual(hd.pick_restores([late, early], ["x"])["x"]["id"], "b")
+
+
+class Retire(unittest.TestCase):
+    cfg = {"apps": {"life": {}}, "srv": "/nonexistent", "docker": "docker", "dockerConfig": "/x"}
+
+    def test_still_registered(self):
+        with self.assertRaisesRegex(Refused, "still in apps.nix"):
+            hd.retire(self.cfg, "life")
+
+    def test_not_an_app(self):
+        for name in ("platform", "../etc", ".retired", "", "-x"):
+            with self.subTest(name=name), self.assertRaisesRegex(Refused, "not an app name"):
+                hd.retire(self.cfg, name)
+
+    def test_nothing_there(self):
+        with self.assertRaisesRegex(Refused, "nothing to retire"):
+            hd.retire(self.cfg, "gone")
+
+
 if __name__ == "__main__":
     unittest.main()

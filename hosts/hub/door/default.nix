@@ -61,6 +61,8 @@ let
       }) apps;
       docker = lib.getExe docker;
       sops = lib.getExe pkgs.sops;
+      restic = lib.getExe pkgs.restic;
+      backupEnv = config.sops.secrets.backup_env.path;
       hubKey = config.sops.secrets.hub_age_key.path;
       srv = "/srv";
       dataUid = config.users.users.apps.uid;
@@ -199,6 +201,52 @@ in
       printf '{"auths":{"ghcr.io":{"auth":"%s"}}}\n' "$auth" > /var/lib/hub-deploy/docker/config.json.new
       mv /var/lib/hub-deploy/docker/config.json.new /var/lib/hub-deploy/docker/config.json
     '';
+  };
+
+  # A fresh box rebuilds itself (docs/nixos-migration.md, "Deleting the box"): data
+  # from restic, then every app's kept release through the door. Each runs once,
+  # leaving a marker in /srv; if one fails, the next boot carries on from there.
+  systemd.services.hub-restore = {
+    description = "Restore every app's data from restic (a fresh box, once)";
+    wantedBy = [ "multi-user.target" ];
+    wants = [ "network-online.target" ];
+    after = [ "network-online.target" ];
+    unitConfig.ConditionPathExists = "!/srv/.restored";
+    serviceConfig = {
+      Type = "oneshot";
+      RemainAfterExit = true;
+      ExecStart = "${hubDeploy}/bin/hub-deploy --restore";
+      TimeoutStartSec = "2h";
+    };
+  };
+  systemd.services.hub-redeploy = {
+    description = "Redeploy every app's kept release (a fresh box, once)";
+    wantedBy = [ "multi-user.target" ];
+    # Not before the data is back: an app started on an empty ./data initialises
+    # a new, empty database there.
+    requires = [ "hub-restore.service" ];
+    wants = [
+      "docker.service"
+      "stack-traefik.service"
+      "ghcr-auth.service"
+    ];
+    after = [
+      "hub-restore.service"
+      "docker.service"
+      "docker-networks.service"
+      "stack-traefik.service"
+      "ghcr-auth.service"
+    ];
+    unitConfig.ConditionPathExists = [
+      "/srv/.restored"
+      "!/srv/.redeployed"
+    ];
+    serviceConfig = {
+      Type = "oneshot";
+      RemainAfterExit = true;
+      ExecStart = "${hubDeploy}/bin/hub-deploy --redeploy";
+      TimeoutStartSec = "1h";
+    };
   };
 
   systemd.tmpfiles.rules = [

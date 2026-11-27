@@ -30,6 +30,29 @@ let
     '';
   };
 
+
+  # The backup and its retention: stacks/backup/run.sh in one mode or the other.
+  backupUnit = mode: description: {
+    inherit description;
+    requires = [ "docker.service" ];
+    after = [
+      "docker.service"
+      "hub-restore.service"
+    ];
+    unitConfig.ConditionPathExists = "/srv/.restored";
+    path = [
+      pkgs.restic
+      docker
+    ];
+    environment = {
+      HOME = "/root";
+      BACKUP_ENV_FILE = config.sops.secrets.backup_env.path;
+    };
+    serviceConfig = {
+      Type = "oneshot";
+      ExecStart = "${pkgs.writeShellScript "hub-backup" (builtins.readFile ../../stacks/backup/run.sh)} ${mode}";
+    };
+  };
 in
 {
   imports = [
@@ -37,6 +60,7 @@ in
     ./disko.nix
     ./stacks.nix
     ./door
+    ./comin.nix
   ];
 
   nixpkgs.hostPlatform = "x86_64-linux";
@@ -220,27 +244,26 @@ in
 
   # ---------------------------------------------------------------- housekeeping
 
-  # Nightly restic backup of every /srv/*/data, plus a pg_dumpall of any running
-  # Postgres first. Same script the Ubuntu box runs, with its credentials from sops-nix.
-  systemd.services.backup = {
-    description = "Nightly restic backup of /srv/*/data to Spaces";
-    requires = [ "docker.service" ];
-    after = [ "docker.service" ];
-    path = [
-      pkgs.restic
-      docker
-    ];
-    environment = {
-      HOME = "/root";
-      BACKUP_ENV_FILE = config.sops.secrets.backup_env.path;
-    };
-    serviceConfig.Type = "oneshot";
-    script = builtins.readFile ../../stacks/backup/run.sh;
-  };
+  # Hourly restic backup of every /srv/*/data and /srv/*/.release, plus a pg_dumpall
+  # of any running Postgres first, and retention applied daily. The script is shared
+  # with the Ubuntu box (which runs both nightly); credentials come from sops-nix.
+  #
+  # Neither runs on a box that hasn't been restored yet (hub-restore, in door/): an
+  # empty fresh box must never become the newest snapshot.
+  systemd.services.backup = backupUnit "backup" "Hourly restic backup of /srv/*/data and /srv/*/.release to Spaces";
+  systemd.services.backup-prune = backupUnit "prune" "Daily restic retention (forget --prune) on the backups in Spaces";
   systemd.timers.backup = {
     wantedBy = [ "timers.target" ];
     timerConfig = {
-      OnCalendar = "*-*-* 03:00:00";
+      OnCalendar = "hourly";
+      Persistent = true;
+      RandomizedDelaySec = "5m";
+    };
+  };
+  systemd.timers.backup-prune = {
+    wantedBy = [ "timers.target" ];
+    timerConfig = {
+      OnCalendar = "*-*-* 04:30:00";
       Persistent = true;
       RandomizedDelaySec = "30m";
     };

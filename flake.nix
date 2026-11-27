@@ -19,6 +19,12 @@
       url = "github:Mic92/sops-nix";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+
+    # Pulls this repo's main and switches the box to it: how host changes deploy.
+    comin = {
+      url = "github:nlewo/comin";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 
   outputs =
@@ -26,6 +32,7 @@
       nixpkgs,
       disko,
       sops-nix,
+      comin,
       ...
     }:
     {
@@ -33,6 +40,7 @@
         modules = [
           disko.nixosModules.disko
           sops-nix.nixosModules.sops
+          comin.nixosModules.comin
           ./hosts/hub/configuration.nix
         ];
       };
