@@ -1,0 +1,154 @@
+name: studentbase
+
+# Phase 4 of hub's PLAN.md: a lift-and-shift of the DigitalOcean droplet onto the
+# shared box, deliberately changing as little as possible. The app image is the
+# one that already runs in production — one container running Next.js (:3000) and
+# Apollo (:8080) under start.sh. Splitting those into two services is Phase 5, on
+# a box that is already serving.
+#
+# The one thing that could not stay as-is: the droplet ran the container with
+# `--network=host`, so the app reached Postgres and Redis on localhost. Compose
+# puts each service on its own network with DNS names, so DATABASE_URL points at
+# `postgres` (it is in .env, alongside the password) and REDIS_URL at `redis`.
+
+services:
+  web:
+    # The repo is WaqasAliAbbasi/StudentBase; GHCR image names must be lowercase.
+    # It moved here from the StudentBase org — hub's workflow derives the image
+    # name from the owning repo, so this path has to track the owner.
+    image: ghcr.io/waqasaliabbasi/studentbase:${IMAGE_TAG}
+    restart: always
+    # DATABASE_URL, JWT_SECRET, CONTACT_EMAIL_ADDRESS, POSTMARK_API_KEY,
+    # EMAIL_VERIFICATION_SECRET, DO_SPACES_* , FACEBOOK_APP_*,
+    # GOOGLE_ANALYTICS_VIEW_ID, GOOGLE_SERVICE_ACCOUNT_*
+    # — every one of these was in /env on the droplet, written by Terraform.
+    env_file: .env
+    environment:
+      - NODE_ENV=production
+      # Was an implicit localhost:6379 under host networking.
+      - REDIS_URL=redis://redis:6379
+    # No log bind-mount. The droplet mapped /logs/studentbase, but that directory
+    # is root-owned and its newest file is five months stale — the image has run
+    # as `app` (uid 1001) for far longer than that and has been silently unable
+    # to write there. Container logs go to Dozzle either way.
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    labels:
+      - traefik.enable=true
+
+      # Two routers onto one container because it serves two apps on two ports.
+      # api.studentbase.app is matched first: without an explicit priority
+      # Traefik orders by rule length, and there is no reason to leave which
+      # router wins as an emergent property of how long a hostname happens to be.
+      - traefik.http.routers.studentbase-api.rule=Host(`api.studentbase.app`)
+      - traefik.http.routers.studentbase-api.priority=100
+      - traefik.http.routers.studentbase-api.tls.certresolver=le
+      - traefik.http.routers.studentbase-api.service=studentbase-api
+      - traefik.http.services.studentbase-api.loadbalancer.server.port=8080
+
+      - traefik.http.routers.studentbase-web.rule=Host(`studentbase.app`) || Host(`www.studentbase.app`)
+      - traefik.http.routers.studentbase-web.priority=50
+      - traefik.http.routers.studentbase-web.tls.certresolver=le
+      - traefik.http.routers.studentbase-web.service=studentbase-web
+      - traefik.http.services.studentbase-web.loadbalancer.server.port=3000
+
+      # These are apex/www records pointed at the box by hand, not the
+      # *.waqasali.dev wildcard — so unlike every other project here, DNS must
+      # already resolve before Traefik can complete the ACME challenge.
+    networks:
+      - edge
+      - default
+    # start.sh runs two Node processes; the Next.js build alone was given a
+    # 4 GB heap. 1.5 GB is roughly twice observed steady-state on the droplet.
+    mem_limit: 1536m
+    security_opt:
+      - no-new-privileges:true
+
+  # Applies pending Prisma migrations, then exits. The deploy workflow runs this
+  # to completion between `docker compose pull` and `up -d`; a non-zero exit
+  # aborts the deploy with the old `web` container still serving, so a bad
+  # migration costs a red build rather than downtime.
+  #
+  # The corollary is that every migration runs against the *previous* release's
+  # code for as long as the deploy takes: they must be backwards-compatible.
+  # Expand/contract — add a nullable column, backfill, drop the old one in a
+  # later deploy — not a rename in one step.
+  #
+  # `profiles:` keeps it out of `up -d` entirely; `compose run` enables the
+  # profile itself, so this service only exists for the length of a migration.
+  migrate:
+    # A different image from `web`: the migration files and the prisma CLI are
+    # build-time things, and the container that serves traffic has no business
+    # holding rights to rewrite the schema. Built from the `migrate` stage of
+    # the same Dockerfile, at the same commit.
+    image: ghcr.io/waqasaliabbasi/studentbase:${PRE_DEPLOY_IMAGE_TAG}
+    profiles:
+      - migrate
+    # For DATABASE_URL — the same one `web` gets, `?schema=prod$default` and
+    # all, so migrations land in the schema the data is actually in.
+    env_file: .env
+    depends_on:
+      postgres:
+        condition: service_healthy
+    # Not on `edge`. Nothing routes to it; it only ever talks to postgres.
+    networks:
+      - default
+    # A one-shot, so the default policy is the right one — spelled out because
+    # every other service here says `always` and silence would read as an
+    # oversight. A migration that fails must stay failed and fail the deploy.
+    restart: "no"
+    mem_limit: 512m
+    security_opt:
+      - no-new-privileges:true
+
+  postgres:
+    image: postgres:17
+    restart: always
+    # No `user:` override, deliberately — same as the droplet. The image's
+    # entrypoint starts as root and chowns PGDATA to postgres:postgres (999:999)
+    # itself before dropping privileges via gosu, which works no matter what uid
+    # the bind-mount happens to be owned by beforehand (Docker auto-creates a
+    # missing source as root; a tar-extraction by `deploy` in step 3 of the
+    # cutover runbook lands it as 1000). Pinning `user: "1000:1000"` here was
+    # tried and is wrong: initdb calls getpwuid() on that uid *before* the
+    # entrypoint has a chance to drop privileges, and the image's own
+    # /etc/passwd has no entry for 1000, only for `postgres` — so it fails
+    # immediately with "could not look up effective user ID 1000".
+    environment:
+      - POSTGRES_USER=prisma
+      - POSTGRES_PASSWORD=prisma
+    volumes:
+      # The droplet used a named volume, which the nightly backup cannot see.
+      # A bind mount under ./data is the hub convention precisely so that data
+      # this important is not silently unbacked-up.
+      - ./data/postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U prisma"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    mem_limit: 512m
+    security_opt:
+      - no-new-privileges:true
+
+  redis:
+    image: redis:8-alpine
+    restart: always
+    # Same flags as the droplet. Purely a cache: it is deliberately not
+    # persisted and not copied at cutover, so it starts empty and refills.
+    command: redis-server --maxmemory 150mb --maxmemory-policy allkeys-lru
+    mem_limit: 256m
+    security_opt:
+      - no-new-privileges:true
+
+networks:
+  edge:
+    external: true
+  # Implicit, but named here to make the split explicit: only `web` joins
+  # `edge`, so Postgres and Redis are unreachable from Traefik or any other
+  # project on the box.
+  default:

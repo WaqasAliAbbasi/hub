@@ -12,14 +12,27 @@
       url = "github:nix-community/disko";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+
+    # Decrypts this repo's sops files on the box at activation, with the box's SSH host
+    # key, into /run/secrets (in memory).
+    sops-nix = {
+      url = "github:Mic92/sops-nix";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 
   outputs =
-    { nixpkgs, disko, ... }:
+    {
+      nixpkgs,
+      disko,
+      sops-nix,
+      ...
+    }:
     {
       nixosConfigurations.hub = nixpkgs.lib.nixosSystem {
         modules = [
           disko.nixosModules.disko
+          sops-nix.nixosModules.sops
           ./hosts/hub/configuration.nix
         ];
       };

@@ -12,7 +12,7 @@ HUB_IP    = $(shell $(TFENV) '$(TF) output -raw server_ipv4' 2>/dev/null)
 SSH       = ssh deploy@$(HUB_IP)
 ROOT_SSH  = ssh root@$(HUB_IP)
 
-.PHONY: help secrets-init secrets-ci-init secrets init fmt validate plan apply destroy ip ssh sync platform up logs ps disk prune provision
+.PHONY: help secrets-init secrets-ci-init secrets init fmt validate plan apply destroy ip ssh sync platform up logs ps disk prune provision check show build test-door
 
 help:
 	@echo "First time only:"
@@ -32,6 +32,13 @@ help:
 	@echo "  make prune     run the weekly cleanup now"
 	@echo "  make provision apply ops/ (packages, systemd units) to the existing box"
 	@echo "  make ssh       shell on the box"
+	@echo ""
+	@echo "NixOS box (fastest first):"
+	@echo "  make test-door             the deploy door's policy tests, natively (~2s)"
+	@echo "  make check                 evaluate the whole system: types, options, assertions (~5s)"
+	@echo "  make show UNIT=backup.service   print a generated unit, no build (~5s)"
+	@echo "  make show ETC=ssh/sshd_config   print a generated /etc file, no build"
+	@echo "  make build                 build everything, as CI does (~20s once deps are cached)"
 	@echo ""
 	@echo "Secrets:"
 	@echo "  make secrets FILE=stacks/backup/secrets.enc.env   edit (or create) one secret"
@@ -213,3 +220,26 @@ provision:
 	rsync -az ops/systemd/ root@$(HUB_IP):/etc/systemd/system/
 	rsync -az ops/provision.sh root@$(HUB_IP):/root/provision.sh
 	@$(ROOT_SSH) 'chmod +x /root/provision.sh && /root/provision.sh'
+
+
+# --------------------------------------------------------------------- nixos
+
+# The inner loop. Most changes only need `check`: evaluation is where type errors,
+# missing options and assertions show up, and it builds nothing. `build` is for
+# before pushing, and CI runs it anyway. See bin/nix.
+SYSTEM := .\#nixosConfigurations.hub.config
+
+test-door:
+	cd hosts/hub/door && uv run --quiet --with pyyaml python -m unittest
+
+check:
+	@bin/nix eval --raw $(SYSTEM).system.build.toplevel.drvPath >/dev/null && echo "evaluates"
+
+show:
+	@if [ -n "$(UNIT)" ]; then bin/nix eval --raw '$(SYSTEM).systemd.units."$(UNIT)".text'; \
+	elif [ -n "$(ETC)" ]; then bin/nix eval --raw '$(SYSTEM).environment.etc."$(ETC)"' \
+		--apply 'e: if e.text != null then e.text else builtins.readFile e.source'; \
+	else echo "usage: make show UNIT=<name.service> | ETC=<path under /etc>"; exit 1; fi
+
+build:
+	bin/nix build --no-link --print-out-paths $(SYSTEM).system.build.toplevel

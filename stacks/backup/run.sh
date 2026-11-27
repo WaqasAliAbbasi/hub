@@ -6,8 +6,9 @@ set -eu
 cd /srv/platform/backup
 
 # Written at 0600 by `make sync`, which decrypts secrets.enc.env on your laptop.
+# On NixOS, sops-nix decrypts it into /run/secrets and the unit sets BACKUP_ENV_FILE.
 set -a
-. ./.env
+. "${BACKUP_ENV_FILE:-./.env}"
 set +a
 
 restic snapshots >/dev/null 2>&1 || restic init
