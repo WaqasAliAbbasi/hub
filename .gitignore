@@ -39,4 +39,8 @@ terraform.rc
 *.env
 !*.enc.env
 
+# `nix build` output symlinks
+result
+result-*
+
 .vscode

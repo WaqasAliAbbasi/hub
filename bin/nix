@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# Nix, run in a Linux container, so the Mac needs nothing but Docker.
+#
+#   bin/nix flake lock
+#   bin/nix build --no-link .#nixosConfigurations.hub.config.system.build.toplevel
+#
+# The container is x86_64 Linux like the box, so it can build the whole system, not
+# just evaluate it (on Apple silicon, through Docker's Rosetta emulation). The Nix
+# store persists in the `hub-nix` volume, so only the first run downloads much.
+# `docker volume rm hub-nix` resets it, and is needed after bumping the image: the
+# volume keeps the Nix it was first created with.
+#
+# Nix sees a filtered copy of the repo, not the repo itself. terraform/.terraform is
+# ~200 MB of provider binaries Nix would otherwise copy into its store on every run,
+# and with .git present Nix would ignore files jj hasn't committed yet. Only flake.lock
+# is copied back.
+set -euo pipefail
+
+repo=$(cd "$(dirname "$0")/.." && pwd)
+image=docker.io/nixos/nix:2.35.6
+
+tty=
+if [ -t 0 ] && [ -t 1 ]; then tty=-t; fi
+
+exec docker run --rm -i $tty \
+  --platform linux/amd64 \
+  -v hub-nix:/nix \
+  -v "$repo:/hub" \
+  -e NIX_CONFIG=$'experimental-features = nix-command flakes\nfilter-syscalls = false' \
+  "$image" sh -euc '
+    mkdir /src
+    tar -C /hub --exclude=./.git --exclude=./.jj --exclude=./terraform/.terraform -cf - . \
+      | tar -C /src -xf -
+    cd /src
+    status=0
+    nix "$@" || status=$?
+    hash() { if [ -f "$1" ]; then sha256sum < "$1"; fi; }
+    if [ -f flake.lock ] && [ "$(hash flake.lock)" != "$(hash /hub/flake.lock)" ]; then
+      cp flake.lock /hub/flake.lock
+    fi
+    exit "$status"
+  ' sh "$@"

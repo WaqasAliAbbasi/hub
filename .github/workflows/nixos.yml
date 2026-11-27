@@ -1,0 +1,32 @@
+name: nixos
+
+# Builds the whole NixOS system for the hub box, so a broken config, or a nixpkgs
+# update that removed an option, fails here instead of on the box. Nothing is deployed.
+on:
+  pull_request:
+    paths:
+      - flake.nix
+      - flake.lock
+      - hosts/**
+      - stacks/backup/run.sh
+      - .github/workflows/nixos.yml
+  push:
+    branches: [main]
+    paths:
+      - flake.nix
+      - flake.lock
+      - hosts/**
+      - stacks/backup/run.sh
+      - .github/workflows/nixos.yml
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: cachix/install-nix-action@v31
+      - name: Build the system
+        run: nix build .#nixosConfigurations.hub.config.system.build.toplevel --print-build-logs
