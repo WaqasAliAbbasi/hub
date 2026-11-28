@@ -4,16 +4,48 @@
 {
   config,
   lib,
+  pkgs,
   ...
 }:
 
 let
   docker = config.virtualisation.docker.package;
 
-  # environment is what the unit passes to compose.
+  # Traefik's file provider directory: this repo's stacks/traefik/dynamic/*.yml,
+  # copied in as platform-*.yml, and the app-<app>.yml routes hub-deploy writes
+  # (door/default.nix, routesDir). Traefik watches only one directory, and only its
+  # top level, so both live here.
+  dynamicDir = "/var/lib/traefik-dynamic";
+
+  # Copies in the platform's files, each under a name Traefik skips (not .yml)
+  # first, so it never reads half of one; then drops platform files that are gone.
+  # App files are hub-deploy's and left alone.
+  installDynamic = pkgs.writeShellScript "traefik-dynamic" ''
+    set -euo pipefail
+    PATH=${lib.makeBinPath [ pkgs.coreutils ]}
+    src=${stackSource "traefik"}/dynamic
+    install -d -m 0755 ${dynamicDir}
+    for f in "$src"/*.yml; do
+      name=platform-$(basename "$f")
+      install -m 0644 "$f" "${dynamicDir}/$name.new"
+      mv -f "${dynamicDir}/$name.new" "${dynamicDir}/$name"
+    done
+    for f in ${dynamicDir}/platform-*.yml; do
+      [ -e "$f" ] || continue
+      name=$(basename "$f")
+      [ -e "$src/''${name#platform-}" ] || rm -f "$f"
+    done
+  '';
+
+  # environment is what the unit passes to compose; prepare runs before every
+  # `up -d`, start and reload.
   stacks = {
     traefik = {
-      environment.ADMIN_USERS_FILE = config.sops.secrets.traefik_admin_users.path;
+      environment = {
+        ADMIN_USERS_FILE = config.sops.secrets.traefik_admin_users.path;
+        DYNAMIC_DIR = dynamicDir;
+      };
+      prepare = installDynamic;
     };
     dozzle = { };
   };
@@ -57,17 +89,21 @@ let
         Type = "oneshot";
         RemainAfterExit = true;
         ExecStart = up;
-        ExecReload = up;
+        ExecReload = lib.optional (stack ? prepare) stack.prepare ++ [ up ];
         # Runs when the stack is removed from `stacks` above (and at shutdown).
         ExecStop = "${compose} down";
         TimeoutStartSec = "5min";
-      };
+      }
+      // lib.optionalAttrs (stack ? prepare) { ExecStartPre = stack.prepare; };
     };
 in
 {
   systemd.services = lib.mapAttrs' (
     name: stack: lib.nameValuePair "stack-${name}" (stackUnit name stack)
   ) stacks;
+
+  # Before any unit: hub-deploy writes into it too.
+  systemd.tmpfiles.rules = [ "d ${dynamicDir} 0755 root root -" ];
 
   # Bind-mounted into Traefik. Docker resolves the /run/secrets symlink when the
   # container is created, so a changed file needs the container recreated: a restart

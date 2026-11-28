@@ -2,26 +2,28 @@
 
 An app's CI logs in as that app's user, whose forced command is
 `sudo hub-deploy <app>`; sudo allows that one argument and nothing else. stdin is
-a tar stream holding `compose.yml` (image tags already filled in) and, if the app
+a tar stream holding `hub.yml` (image tags already filled in) and, if the app
 has secrets, `secrets.enc.env`, still encrypted. As root, this:
 
   1. takes a per-app lock;
-  2. refuses anything the policy below doesn't allow (it fails closed: the
+  2. reads hub.yml, refusing anything it doesn't describe (it fails closed: the
      running release keeps serving);
   3. decrypts the secrets with the hub key;
-  4. pulls, runs the app's pre-deploy service (a migration) while the old
-     release serves, then `up -d`;
-  5. keeps the release, still encrypted, in /srv/<app>/.release.
+  4. writes the compose file itself, pulls, runs the app's pre-deploy service (a
+     migration) while the old release serves, then `up -d`;
+  5. writes the app's Traefik routes;
+  6. keeps the release, still encrypted, in /srv/<app>/.release.
 
 As root only (see USAGE at the bottom), it also retires an app, and on a fresh
 box restores every app's data and redeploys its kept release.
 
-The policy allows only what's listed, rather than refusing what's known to be
-bad: a compose key or Traefik label nobody thought about is refused, not passed.
-It runs on `docker compose config`, compose's own reading of the file, so it
-checks what compose will do rather than what a second parser thinks the file
-says. The raw file is checked first only for what `config` itself would act on:
-files it reads (env_file, include, extends) and the top-level shape.
+An app doesn't send a compose file. It sends hub.yml, a manifest that can only say
+safe things: which images, their environment, where under ./data they keep state,
+and which of the app's own hostnames route to which port. The door writes the
+compose file and the Traefik routes from it, so every setting that matters
+(networks, mounts, security_opt, router names, rules) is the door's to choose and
+can't be got wrong by an app. Traefik reads app routes only from the files written
+here; its Docker provider only sees the platform's own stacks (stacks/traefik).
 """
 
 import datetime
@@ -42,14 +44,19 @@ CONFIG_PATH = "@config@"
 
 MAX_BUNDLE = 1 << 20  # the whole tar stream
 MAX_FILE = 256 << 10  # each file in it
-BUNDLE_FILES = {"compose.yml", "secrets.enc.env"}
+BUNDLE_FILES = {"hub.yml", "secrets.enc.env"}
+
+# The profile the door puts the app's pre-deploy service (apps.nix preDeploy)
+# behind, so `up -d` never starts it.
+PRE_DEPLOY_PROFILE = "pre-deploy"
+SECRETS_FILE = "secrets.env"
 
 
 class Refused(Exception):
     """The deploy breaks policy. Nothing was changed."""
 
 
-# ------------------------------------------------------------------ raw checks
+# ---------------------------------------------------------------- reading hub.yml
 
 
 class _StrictLoader(yaml.SafeLoader):
@@ -68,253 +75,351 @@ def _no_duplicates(loader, node, deep=False):
 
 _StrictLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _no_duplicates)
 
-TOP_KEYS = {"name", "services", "networks", "volumes"}
 
-# Everything an app's service may say. Anything else, from `privileged` and
-# `ports` to keys compose adds next year, is refused.
-SERVICE_KEYS = {
-    "image",
-    "restart",
-    "command",
-    "entrypoint",
-    "environment",
-    "env_file",
-    "labels",
-    "networks",
-    "volumes",
-    "depends_on",
-    "healthcheck",
-    "profiles",
-    "user",
-    "working_dir",
-    "mem_limit",
-    "mem_reservation",
-    "cpus",
-    "security_opt",
-    "stop_grace_period",
-    "stop_signal",
-    "init",
-    "read_only",
-    "tmpfs",
-    "expose",
-}
-
-
-def _extension(key):
-    return isinstance(key, str) and key.startswith("x-")
-
-
-def check_raw(text, app):
-    """Checks on the file as written, before compose reads anything it names."""
+def load_yaml(text):
     try:
-        doc = yaml.load(text, Loader=_StrictLoader)  # noqa: S506 (a SafeLoader)
+        # No anchors or aliases: nothing in hub.yml needs them, and an alias can
+        # expand a small file into a huge document.
+        for event in yaml.parse(text, Loader=yaml.SafeLoader):
+            if isinstance(event, yaml.AliasEvent) or getattr(event, "anchor", None):
+                raise Refused("hub.yml may not use YAML anchors or aliases")
+        return yaml.load(text, Loader=_StrictLoader)  # noqa: S506 (a SafeLoader)
     except yaml.YAMLError as e:
-        raise Refused(f"compose.yml is not valid YAML: {e}") from None
-    if not isinstance(doc, dict):
-        raise Refused("compose.yml must be a mapping")
-    for key in doc:
-        if key not in TOP_KEYS and not _extension(key):
-            raise Refused(f"top-level `{key}` is not allowed")
-    if doc.get("name") != app:
-        raise Refused(f"`name:` must be {app!r}")
-    services = doc.get("services")
-    if not isinstance(services, dict) or not services:
-        raise Refused("`services:` must list at least one service")
-    for name, svc in services.items():
-        if not isinstance(svc, dict):
-            raise Refused(f"service {name}: must be a mapping")
-        for key in svc:
-            if key not in SERVICE_KEYS and not _extension(key):
-                raise Refused(f"service {name}: `{key}` is not allowed")
-        # The one file compose may read on the app's behalf: its own secrets.
-        env_file = svc.get("env_file")
-        if env_file is not None and env_file not in (".env", [".env"]):
-            raise Refused(f"service {name}: env_file may only be `.env`")
+        raise Refused(f"hub.yml is not valid YAML: {e}") from None
 
 
-# ------------------------------------------------------- policy on compose's view
+# Names the door builds other names from. No `--`: the door joins names with it
+# (`<app>--<service>`), so a joined name can only be split one way.
+NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+ENV_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+# A path component under ./data: no `.` or `..`, nothing hidden.
+DATA_PART = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]*")
+PATH_PREFIX = re.compile(r"/[A-Za-z0-9._~/-]*")
+DURATION = re.compile(r"(?:\d+(?:\.\d+)?(?:ns|us|ms|s|m|h))+")
+MEMORY = re.compile(r"\d+[bkmg]?")
+USER = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*(?::[A-Za-z0-9_][A-Za-z0-9_.-]*)?")
+SIGNAL = re.compile(r"SIG[A-Z0-9+]+")
+# Loose on purpose (compose and the registry have the last word on what an image
+# reference is); it only keeps out whitespace, `$`, and a leading `-`.
+IMAGE = re.compile(r"[a-z0-9][A-Za-z0-9._/:@-]*")
 
-NAME = r"[a-z0-9][a-z0-9-]*"
-HOST = r"Host\(`[a-z0-9.-]+`\)"
-# Matchers allowed after `&&`. Host-free on purpose: only the leading Host() part
-# decides which hostnames a router answers for.
-MATCHER = r"(?:Path|PathPrefix|PathRegexp|Method|Header|HeaderRegexp|Query|QueryRegexp)\(`[^`]*`(?:\s*,\s*`[^`]*`)?\)"
-MIDDLEWARE_TYPES = {
-    "headers",
-    "redirectregex",
-    "redirectscheme",
-    "stripprefix",
-    "stripprefixregex",
-    "addprefix",
-    "compress",
-    "ratelimit",
-    "inflightreq",
-    "buffering",
-    "ipallowlist",
-}
-FILE_MIDDLEWARES = {"admin-auth@file", "security-headers@file"}
-
-
-def _own(name, app):
-    """Router, service and middleware names are the app's own: `app` or `app-*`.
-    Traefik's names are global, so a clash would knock out another app's route."""
-    return name == app or name.startswith(app + "-")
+RESTART = {"always", "unless-stopped", "on-failure", "no"}
+DEPENDS = {"started": "service_started", "healthy": "service_healthy", "completed": "service_completed_successfully"}
+# Middlewares a route may name, from stacks/traefik/dynamic. security-headers
+# isn't one: the websecure entry point applies it to every router already.
+MIDDLEWARES = {"admin-auth": "admin-auth@file"}
+# Platform names on `edge`, where a service's name is a DNS name.
+RESERVED = {"socket-proxy", "traefik", "dozzle"}
 
 
-def check_rule(rule, hosts):
-    """A router rule is `Host(..) [|| Host(..)]* [&& <matchers>]`: it can narrow
-    its hosts, never widen them. Every hostname must be one the app owns."""
-    hosts_part = rf"\(?\s*{HOST}(?:\s*\|\|\s*{HOST})*\s*\)?"
-    m = re.fullmatch(rf"\s*(?P<head>{hosts_part})\s*(?:&&\s*(?P<rest>.+?))?\s*", rule)
-    if not m:
-        raise Refused(f"rule {rule!r}: must start with Host(`...`), optionally && more matchers")
-    head, rest = m.group("head"), m.group("rest")
-    outside = re.sub(HOST, "", head)
-    if outside.count("(") != outside.count(")"):
-        raise Refused(f"rule {rule!r}: unbalanced parentheses")
-    for host in re.findall(r"Host\(`([a-z0-9.-]+)`\)", head):
+def _mapping(where, node, required=(), optional=()):
+    if not isinstance(node, dict):
+        raise Refused(f"{where}: must be a mapping")
+    for key in node:
+        if key not in required and key not in optional:
+            raise Refused(f"{where}: `{key}` is not allowed")
+    for key in required:
+        if key not in node:
+            raise Refused(f"{where}: `{key}` is required")
+    return node
+
+
+def _str(where, value, pattern=None):
+    if isinstance(value, bool) or not isinstance(value, str):
+        hint = " (quote it: YAML reads yes/no/on/off as booleans)" if isinstance(value, bool) else ""
+        raise Refused(f"{where}: must be a string{hint}")
+    if "\0" in value or (pattern and not pattern.fullmatch(value)):
+        raise Refused(f"{where}: {value!r} is not allowed")
+    return value
+
+
+def _int(where, value, lo, hi):
+    if isinstance(value, bool) or not isinstance(value, int) or not lo <= value <= hi:
+        raise Refused(f"{where}: must be a whole number from {lo} to {hi}")
+    return value
+
+
+def _list(where, value, item):
+    if not isinstance(value, list):
+        raise Refused(f"{where}: must be a list")
+    return [item(f"{where}[{i}]", v) for i, v in enumerate(value)]
+
+
+def _dict(where, value):
+    """A mapping whose keys the caller checks."""
+    if not isinstance(value, dict):
+        raise Refused(f"{where}: must be a mapping")
+    return value
+
+
+def _bool(where, value):
+    if not isinstance(value, bool):
+        raise Refused(f"{where}: must be true or false")
+    return value
+
+
+def _abs_path(where, value):
+    _str(where, value)
+    parts = value.split("/")
+    if not value.startswith("/") or any(p in (".", "..") for p in parts) or "//" in value:
+        raise Refused(f"{where}: {value!r} must be an absolute path, without . or ..")
+    return value
+
+
+def _command(where, value):
+    """A string (run by compose's shell-style split) or a list of strings."""
+    if isinstance(value, list):
+        return _list(where, value, _str)
+    return _str(where, value)
+
+
+def _env_value(where, value):
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return str(value)
+    return _str(where, value)
+
+
+def _route(where, node, hosts):
+    _mapping(where, node, required=("hosts", "port"), optional=("path", "priority", "middlewares"))
+    route = {"hosts": _list(f"{where}.hosts", node["hosts"], _str), "port": _int(f"{where}.port", node["port"], 1, 65535)}
+    if not route["hosts"]:
+        raise Refused(f"{where}.hosts: must name at least one hostname")
+    for host in route["hosts"]:
         if host not in hosts:
-            raise Refused(f"rule {rule!r}: {host} is not one of this app's hostnames")
-    if rest is None:
-        return
-    # What's left may only AND more conditions on. A `||` at the top level
-    # would match those conditions on every host.
-    depth = 0
-    for token in re.findall(rf"{MATCHER}|\|\||&&|!|\(|\)|\s+|.", rest):
-        if token.isspace() or re.fullmatch(MATCHER, token) or token in ("&&", "!"):
-            continue
-        if token == "(":
-            depth += 1
-        elif token == ")":
-            depth -= 1
-            if depth < 0:
-                raise Refused(f"rule {rule!r}: unbalanced parentheses")
-        elif token == "||":
-            if depth == 0:
-                raise Refused(f"rule {rule!r}: `||` after `&&` must be inside parentheses")
-        else:
-            raise Refused(f"rule {rule!r}: {token!r} is not an allowed matcher")
-    if depth != 0:
-        raise Refused(f"rule {rule!r}: unbalanced parentheses")
+            raise Refused(f"{where}.hosts: {host} is not one of this app's hostnames (apps.nix)")
+    if "path" in node:
+        route["path"] = _str(f"{where}.path", node["path"], PATH_PREFIX)
+    if "priority" in node:
+        route["priority"] = _int(f"{where}.priority", node["priority"], 1, 1_000_000)
+    if "middlewares" in node:
+        route["middlewares"] = _list(f"{where}.middlewares", node["middlewares"], _str)
+        for mw in route["middlewares"]:
+            if mw not in MIDDLEWARES:
+                raise Refused(f"{where}.middlewares: {mw!r} is not one of {', '.join(sorted(MIDDLEWARES))}")
+    return route
 
 
-def check_labels(svc_name, labels, app, hosts):
-    for key, value in labels.items():
-        value = str(value)
-        if key == "traefik.enable":
-            if value not in ("true", "false"):
-                raise Refused(f"service {svc_name}: traefik.enable must be true or false")
-            continue
-        m = re.fullmatch(rf"traefik\.http\.(routers|services|middlewares)\.({NAME})\.(.+)", key)
-        if not m:
-            raise Refused(f"service {svc_name}: label {key} is not allowed")
-        kind, name, rest = m.groups()
-        if not _own(name, app):
-            raise Refused(f"service {svc_name}: {kind[:-1]} {name!r} must be named {app} or {app}-*")
-        if kind == "routers":
-            if rest == "rule":
-                check_rule(value, hosts)
-            elif rest == "priority":
-                if not value.isdigit():
-                    raise Refused(f"service {svc_name}: {key} must be a number")
-            elif rest == "tls":
-                if value != "true":
-                    raise Refused(f"service {svc_name}: {key} must be true")
-            elif rest == "tls.certresolver":
-                if value != "le":
-                    raise Refused(f"service {svc_name}: {key} must be `le`")
-            elif rest == "service":
-                # Only the app's own services: `dozzle@docker` or `api@internal`
-                # would hand this hostname a route into something else.
-                if "@" in value or not _own(value, app):
-                    raise Refused(f"service {svc_name}: {key} must be one of this app's own services")
-            elif rest == "middlewares":
-                for mw in (v.strip() for v in value.split(",")):
-                    if mw not in FILE_MIDDLEWARES and ("@" in mw or not _own(mw, app)):
-                        raise Refused(f"service {svc_name}: middleware {mw!r} is not allowed")
-            else:
-                raise Refused(f"service {svc_name}: label {key} is not allowed")
-        elif kind == "services":
-            # Only a port on this container: `server.url` could point Traefik at
-            # anything it can reach, the socket proxy included.
-            if rest == "loadbalancer.server.port":
-                if not value.isdigit():
-                    raise Refused(f"service {svc_name}: {key} must be a number")
-            elif rest == "loadbalancer.server.scheme":
-                if value not in ("http", "https"):
-                    raise Refused(f"service {svc_name}: {key} must be http or https")
-            else:
-                raise Refused(f"service {svc_name}: label {key} is not allowed")
-        else:  # middlewares
-            if rest.split(".", 1)[0] not in MIDDLEWARE_TYPES:
-                raise Refused(f"service {svc_name}: middleware type in {key} is not allowed")
+def _healthcheck(where, node):
+    _mapping(where, node, required=("test",),
+             optional=("interval", "timeout", "retries", "start_period", "start_interval"))
+    test = _command(f"{where}.test", node["test"])
+    if isinstance(test, list) and (not test or test[0] not in ("CMD", "CMD-SHELL", "NONE")):
+        raise Refused(f"{where}.test: a list must start with CMD, CMD-SHELL or NONE")
+    check = {"test": test}
+    for key in ("interval", "timeout", "start_period", "start_interval"):
+        if key in node:
+            check[key] = _str(f"{where}.{key}", node[key], DURATION)
+    if "retries" in node:
+        check["retries"] = _int(f"{where}.retries", node["retries"], 0, 100)
+    return check
 
 
-def check_image_labels(svc_name, labels):
-    """Image labels bypass `compose config`, but Docker still applies them."""
-    for key in labels:
-        if key.startswith("traefik."):
-            raise Refused(f"service {svc_name}: image label {key} is not allowed; "
-                          "put Traefik labels in compose.yml")
+SERVICE_FIELDS = (
+    "command", "entrypoint", "environment", "secrets", "depends_on", "healthcheck", "user",
+    "working_dir", "restart", "cpus", "init", "read_only", "stop_grace_period", "stop_signal",
+    "data", "volumes", "tmpfs", "routes",
+)
 
 
-def check_config(config, app, hosts, app_dir):
-    """Checks on `docker compose --profile '*' config --format json`. Returns the
-    bind-mount sources, for check_binds."""
+def _service(where, node, hosts):
+    # mem_limit is required: one box, and no runaway container should OOM its neighbours.
+    _mapping(where, node, required=("image", "mem_limit"), optional=SERVICE_FIELDS)
+    svc = {
+        "image": _str(f"{where}.image", node["image"], IMAGE),
+        "mem_limit": _str(f"{where}.mem_limit", node["mem_limit"], MEMORY),
+        "restart": _str(f"{where}.restart", node.get("restart", "always")),
+        "secrets": _bool(f"{where}.secrets", node.get("secrets", False)),
+        "routes": [],
+        "data": {},
+        "volumes": {},
+    }
+    if svc["restart"] not in RESTART:
+        raise Refused(f"{where}.restart: must be one of {', '.join(sorted(RESTART))}")
+    for key in ("command", "entrypoint"):
+        if key in node:
+            svc[key] = _command(f"{where}.{key}", node[key])
+    if "environment" in node:
+        env = _dict(f"{where}.environment", node["environment"])
+        svc["environment"] = {_str(f"{where}.environment", k, ENV_KEY): _env_value(f"{where}.environment.{k}", v)
+                              for k, v in env.items()}
+    if "depends_on" in node:
+        deps = _dict(f"{where}.depends_on", node["depends_on"])
+        svc["depends_on"] = {}
+        for dep, cond in deps.items():
+            _str(f"{where}.depends_on", dep, NAME)
+            if _str(f"{where}.depends_on.{dep}", cond) not in DEPENDS:
+                raise Refused(f"{where}.depends_on.{dep}: must be one of {', '.join(DEPENDS)}")
+            svc["depends_on"][dep] = cond
+    if "healthcheck" in node:
+        svc["healthcheck"] = _healthcheck(f"{where}.healthcheck", node["healthcheck"])
+    if "user" in node:
+        svc["user"] = _str(f"{where}.user", node["user"], USER)
+    if "working_dir" in node:
+        svc["working_dir"] = _abs_path(f"{where}.working_dir", node["working_dir"])
+    if "cpus" in node:
+        cpus = node["cpus"]
+        if isinstance(cpus, bool) or not isinstance(cpus, (int, float)) or not 0 < cpus <= 64:
+            raise Refused(f"{where}.cpus: must be a number from 0 to 64")
+        svc["cpus"] = cpus
+    for key in ("init", "read_only"):
+        if key in node:
+            svc[key] = _bool(f"{where}.{key}", node[key])
+    if "stop_grace_period" in node:
+        svc["stop_grace_period"] = _str(f"{where}.stop_grace_period", node["stop_grace_period"], DURATION)
+    if "stop_signal" in node:
+        svc["stop_signal"] = _str(f"{where}.stop_signal", node["stop_signal"], SIGNAL)
+
+    # Mounts, each keyed by where it appears in the container.
+    targets = set()
+
+    def target(key, path):
+        _abs_path(key, path)
+        if path in targets:
+            raise Refused(f"{key}: {path} is mounted twice")
+        targets.add(path)
+        return path
+
+    if "data" in node:
+        for path, rel in _dict(f"{where}.data", node["data"]).items():
+            target(f"{where}.data", path)
+            rel = _str(f"{where}.data.{path}", rel)
+            if rel != "." and not all(DATA_PART.fullmatch(p) for p in rel.split("/")):
+                raise Refused(f"{where}.data.{path}: {rel!r} must be `.` or a relative path under ./data")
+            svc["data"][path] = rel
+    if "volumes" in node:
+        for path, name in _dict(f"{where}.volumes", node["volumes"]).items():
+            target(f"{where}.volumes", path)
+            svc["volumes"][path] = _str(f"{where}.volumes.{path}", name, NAME)
+    if "tmpfs" in node:
+        svc["tmpfs"] = [target(f"{where}.tmpfs", p) for p in _list(f"{where}.tmpfs", node["tmpfs"], _str)]
+
+    if "routes" in node:
+        svc["routes"] = _list(f"{where}.routes", node["routes"], lambda w, r: _route(w, r, hosts))
+    return svc
+
+
+def parse_manifest(text, app, spec):
+    """hub.yml, checked and normalised. Everything it may say is listed above;
+    anything else is refused, not passed on."""
+    doc = _mapping("hub.yml", load_yaml(text), required=("name", "services"))
+    if doc["name"] != app:
+        raise Refused(f"hub.yml: `name:` must be {app!r}")
+    services = _dict("services", doc["services"])
+    if not services:
+        raise Refused("services: must list at least one service")
+    manifest = {}
+    for name, node in services.items():
+        _str("services", name, NAME)
+        if name in RESERVED:
+            raise Refused(f"service {name}: name is reserved for the platform")
+        manifest[name] = _service(f"service {name}", node, spec["hosts"])
+    for name, svc in manifest.items():
+        for dep in svc.get("depends_on", {}):
+            if dep not in manifest:
+                raise Refused(f"service {name}: depends on {dep}, which isn't a service")
+    pre = spec.get("preDeploy")
+    if pre:
+        if pre not in manifest:
+            raise Refused(f"apps.nix names {pre} as the pre-deploy service, but hub.yml has no such service")
+        if manifest[pre]["routes"]:
+            raise Refused(f"service {pre}: the pre-deploy service can't have routes")
+    return manifest
+
+
+# ------------------------------------------------------- what the door writes
+
+
+def _escape(value):
+    """compose interpolates `$` everywhere; hub.yml's values are literal."""
+    if isinstance(value, str):
+        return value.replace("$", "$$")
+    if isinstance(value, list):
+        return [_escape(v) for v in value]
+    if isinstance(value, dict):
+        return {k: _escape(v) for k, v in value.items()}
+    return value
+
+
+def edge_alias(app, service):
+    """The name Traefik reaches a routed service by on `edge`. Unique, and no app
+    can claim another's: names can't contain `--`, and only the door sets aliases."""
+    return f"{app}--{service}"
+
+
+def bind_sources(manifest, data_dir):
+    return sorted({os.path.normpath(os.path.join(data_dir, rel))
+                   for svc in manifest.values() for rel in svc["data"].values()})
+
+
+def render_compose(manifest, app, spec, app_dir):
+    """The compose file the door runs. Nothing in it comes from hub.yml unchecked,
+    and everything that matters to isolation is set here, not by the app."""
     data_dir = os.path.join(app_dir, "data")
+    pre = spec.get("preDeploy")
+    services, volumes = {}, set()
+    routed = False
+    for name, svc in manifest.items():
+        out = {"image": svc["image"]}
+        for key in ("command", "entrypoint", "environment", "healthcheck", "user", "working_dir",
+                    "cpus", "init", "read_only", "stop_grace_period", "stop_signal", "tmpfs"):
+            if key in svc:
+                out[key] = svc[key]
+        if svc["secrets"]:
+            out["env_file"] = [os.path.join(app_dir, SECRETS_FILE)]
+        if "depends_on" in svc:
+            out["depends_on"] = {dep: {"condition": DEPENDS[cond]} for dep, cond in svc["depends_on"].items()}
+        out["restart"] = "no" if name == pre else svc["restart"]
+        if name == pre:
+            out["profiles"] = [PRE_DEPLOY_PROFILE]
+        mounts = []
+        for target, rel in svc["data"].items():
+            mounts.append({"type": "bind", "source": os.path.normpath(os.path.join(data_dir, rel)),
+                           "target": target, "bind": {"create_host_path": True}})
+        for target, vol in svc["volumes"].items():
+            volumes.add(vol)
+            mounts.append({"type": "volume", "source": vol, "target": target})
+        if mounts:
+            out["volumes"] = mounts
+        # Every service is on the app's own network. Only a routed one joins edge,
+        # under a name only the door hands out.
+        out["networks"] = {"default": {}}
+        if svc["routes"]:
+            routed = True
+            out["networks"]["edge"] = {"aliases": [edge_alias(app, name)]}
+        out["mem_limit"] = svc["mem_limit"]
+        out["security_opt"] = ["no-new-privileges:true"]
+        services[name] = out
+    compose = {"name": app, "services": services}
+    if routed:
+        compose["networks"] = {"edge": {"external": True, "name": "edge"}}
+    if volumes:
+        compose["volumes"] = {v: {} for v in sorted(volumes)}
+    return _escape(compose)
 
-    networks = config.get("networks") or {}
-    for key, net in networks.items():
-        extra = set(net) - {"name", "external", "internal", "ipam"}
-        if extra or net.get("ipam") not in (None, {}):
-            raise Refused(f"network {key}: only `external: true` (edge) or `internal` may be set")
-        if net.get("external"):
-            # edge is the only shared network. socket-proxy above all is not one.
-            if key != "edge" or net.get("name") != "edge":
-                raise Refused(f"network {key}: the only external network allowed is edge")
-        elif net.get("name") != f"{app}_{key}":
-            raise Refused(f"network {key}: may not set its own name")
 
-    volumes = config.get("volumes") or {}
-    for key, vol in volumes.items():
-        # No `name:` (another project's volume, e.g. platform_acme), no
-        # `external`, no driver_opts (a bind mount by another name).
-        if set(vol) != {"name"} or vol["name"] != f"{app}_{key}":
-            raise Refused(f"volume {key}: may not set name, external, driver or driver_opts")
-
-    binds = []
-    for name, svc in config["services"].items():
-        for key in svc:
-            if key not in SERVICE_KEYS:
-                raise Refused(f"service {name}: `{key}` is not allowed")
-        if name == "socket-proxy":
-            raise Refused("service socket-proxy: name is reserved for the platform")
-        if svc.get("security_opt") != ["no-new-privileges:true"]:
-            raise Refused(f"service {name}: security_opt must be exactly [no-new-privileges:true]")
-        for net, endpoint in (svc.get("networks") or {}).items():
-            if net not in networks:
-                raise Refused(f"service {name}: network {net} is not declared")
-            aliases = (endpoint or {}).get("aliases") or []
-            if "socket-proxy" in aliases:
-                raise Refused(f"service {name}: alias socket-proxy is reserved for the platform")
-        check_labels(name, svc.get("labels") or {}, app, hosts)
-        for vol in svc.get("volumes") or []:
-            kind = vol.get("type")
-            if kind == "bind":
-                if vol.get("bind") not in (None, {}, {"create_host_path": True}):
-                    raise Refused(f"service {name}: bind options on {vol['target']} are not allowed")
-                source = os.path.normpath(vol["source"])
-                if source != data_dir and not source.startswith(data_dir + os.sep):
-                    raise Refused(f"service {name}: bind mount {vol['source']} is outside ./data")
-                binds.append(source)
-            elif kind == "volume":
-                if vol.get("source") not in volumes:
-                    raise Refused(f"service {name}: volume {vol.get('source')} is not declared")
-                if vol.get("volume") not in (None, {}, {"nocopy": True}):
-                    raise Refused(f"service {name}: volume options on {vol['target']} are not allowed")
-            elif kind != "tmpfs":
-                raise Refused(f"service {name}: {kind} mounts are not allowed")
-    return binds
+def render_routes(manifest, app):
+    """The app's Traefik routes, for the file provider. None if it has none.
+    Router and service names are built from the app's and services' names with
+    `--`, so they can't clash with another app's."""
+    routers, backends = {}, {}
+    for name, svc in manifest.items():
+        for i, route in enumerate(svc["routes"]):
+            backend = f"{app}--{name}--{route['port']}"
+            backends[backend] = {"loadBalancer": {"servers": [
+                {"url": f"http://{edge_alias(app, name)}:{route['port']}"}]}}
+            rule = " || ".join(f"Host(`{h}`)" for h in route["hosts"])
+            if "path" in route:
+                rule = f"({rule}) && PathPrefix(`{route['path']}`)"
+            router = {"rule": rule, "entryPoints": ["websecure"], "tls": {"certResolver": "le"},
+                      "service": backend}
+            if "priority" in route:
+                router["priority"] = route["priority"]
+            if "middlewares" in route:
+                router["middlewares"] = [MIDDLEWARES[m] for m in route["middlewares"]]
+            routers[f"{app}--{name}--{i}"] = router
+    if not routers:
+        return None
+    return {"http": {"routers": routers, "services": backends}}
 
 
 def check_binds(binds, data_dir, mounted_now):
@@ -336,15 +441,6 @@ def check_binds(binds, data_dir, mounted_now):
             path = os.path.join(path, part)
             if os.path.islink(path):
                 raise Refused(f"{path} is a symlink")
-
-
-def check_env(text):
-    """compose reads COMPOSE_* settings from .env too; the app's secrets file
-    doesn't get to change how compose runs."""
-    for line in text.splitlines():
-        key = line.split("=", 1)[0].strip()
-        if key.startswith(("COMPOSE_", "DOCKER_")):
-            raise Refused(f"secrets may not set {key}")
 
 
 # -------------------------------------------------------------------- the deploy
@@ -371,8 +467,8 @@ def read_bundle(stream):
                 files[name] = tar.extractfile(member).read().decode()
     except (tarfile.TarError, UnicodeDecodeError) as e:
         raise Refused(f"bundle is not a tar of text files: {e}") from None
-    if "compose.yml" not in files:
-        raise Refused("bundle has no compose.yml")
+    if "hub.yml" not in files:
+        raise Refused("bundle has no hub.yml")
     return files
 
 
@@ -397,17 +493,6 @@ class Deploy:
             return result.stdout
         # stdout and stderr both go back to CI.
         subprocess.run(cmd, env=self.env, check=True, stderr=subprocess.STDOUT)
-
-    def check_images(self, config):
-        """Refuse routing labels hidden in image metadata, before anything runs."""
-        for name, svc in config["services"].items():
-            result = subprocess.run(
-                [self.cfg["docker"], "image", "inspect", svc["image"]],
-                env=self.env, check=True, capture_output=True, text=True,
-            ).stdout
-            image = json.loads(result)[0]
-            labels = (image.get("Config") or {}).get("Labels") or {}
-            check_image_labels(name, labels)
 
     def prepare_dirs(self):
         for path in (self.cfg["srv"], self.dir):
@@ -465,8 +550,12 @@ class Deploy:
                 f.write(content)
             os.replace(path + ".new", path)
 
+    # What a deploy replaces. `.env` is the old door's secrets file: compose reads
+    # it for its own settings, so it's moved aside, and put back if the deploy fails.
+    MANAGED = ("compose.yml", SECRETS_FILE, ".env")
+
     def restore(self):
-        for name in ("compose.yml", ".env"):
+        for name in self.MANAGED:
             path = os.path.join(self.dir, name)
             if os.path.lexists(path + ".prev"):
                 os.replace(path + ".prev", path)
@@ -474,29 +563,26 @@ class Deploy:
                 os.remove(path)
 
     def deploy(self, files):
-        compose = files["compose.yml"]
-        check_raw(compose, self.app)
+        manifest = parse_manifest(files["hub.yml"], self.app, self.spec)
+        wants_secrets = [name for name, svc in manifest.items() if svc["secrets"]]
+        if wants_secrets and "secrets.enc.env" not in files:
+            raise Refused(f"service {wants_secrets[0]}: `secrets: true`, but the bundle has no secrets.enc.env")
+        compose = render_compose(manifest, self.app, self.spec, self.dir)
+        routes = render_routes(manifest, self.app)
+        binds = bind_sources(manifest, self.data)
         self.prepare_dirs()
-        secrets = None
-        if "secrets.enc.env" in files:
-            secrets = self.decrypt(files["secrets.enc.env"])
-            check_env(secrets)
+        check_binds(binds, self.data, self.mounted_now())
+        secrets = self.decrypt(files["secrets.enc.env"]) if "secrets.enc.env" in files else None
+        log("policy check passed")
 
-        self.install("compose.yml", compose, 0o644)
-        self.install(".env", secrets, 0o600)
+        self.install("compose.yml", yaml.safe_dump(compose, sort_keys=False), 0o644)
+        self.install(SECRETS_FILE, secrets, 0o600)
+        self.install(".env", None, 0o600)
         try:
-            config = json.loads(self.run("--profile", "*", "config", "--format", "json", capture=True))
-            binds = check_config(config, self.app, self.spec["hosts"], self.dir)
-            check_binds(binds, self.data, self.mounted_now())
-            log("policy check passed")
-
             log("pulling images")
             self.run("--profile", "*", "pull", "--quiet")
-            self.check_images(config)
             pre = self.spec.get("preDeploy")
             if pre:
-                if pre in self.run("config", "--services", capture=True).split():
-                    raise Refused(f"pre-deploy service {pre} must be behind a profile, or `up -d` starts it too")
                 log(f"running {pre} while the current release serves")
                 self.run("run", "--rm", "-T", pre)
             # Again, just before containers are created: the old release has been
@@ -508,12 +594,27 @@ class Deploy:
 
         log("starting the new release")
         self.run("up", "-d", "--remove-orphans", "--wait", "--wait-timeout", "300")
+        self.install_routes(routes)
         self.keep_release(files)
-        for name in ("compose.yml.prev", ".env.prev"):
-            path = os.path.join(self.dir, name)
+        for name in self.MANAGED:
+            path = os.path.join(self.dir, name + ".prev")
             if os.path.lexists(path):
                 os.remove(path)
         log("deployed")
+
+    def install_routes(self, routes):
+        """The app's file in Traefik's dynamic directory, which it watches. Written
+        to a name Traefik skips (not .yml), then renamed, so it never reads half a file."""
+        path = os.path.join(self.cfg["routesDir"], f"app-{self.app}.yml")
+        if routes is None:
+            if os.path.lexists(path):
+                os.remove(path)
+            return
+        tmp = path + ".new"
+        with open(tmp, "w") as f:
+            yaml.safe_dump(routes, f, sort_keys=False)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
 
     def keep_release(self, files):
         """What a fresh box redeploys from: the bundle as it arrived, secrets
@@ -550,14 +651,18 @@ def retire(cfg, app):
     d = Deploy(cfg, app, spec={})
     if not os.path.isfile(os.path.join(d.dir, "compose.yml")):
         raise Refused(f"{d.dir}/compose.yml not found: nothing to retire (already done?)")
+    log(f"removing {app}'s routes")
+    d.install_routes(None)
     log(f"stopping {app}")
-    # No -v: named volumes are kept, like everything else here. .env is still
-    # needed at this point, since compose won't parse a file whose env_file is missing.
+    # No -v: named volumes are kept, like everything else here. The secrets file
+    # is still needed at this point, since compose won't parse a file whose
+    # env_file is missing.
     d.run("down", "--remove-orphans")
     if d.containers():
         raise Refused(f"containers labelled {app} are still there after down")
-    if os.path.lexists(os.path.join(d.dir, ".env")):
-        os.remove(os.path.join(d.dir, ".env"))
+    for name in (SECRETS_FILE, ".env"):  # .env: an app last deployed by the old door
+        if os.path.lexists(os.path.join(d.dir, name)):
+            os.remove(os.path.join(d.dir, name))
     retired = os.path.join(cfg["srv"], ".retired")
     os.makedirs(retired, mode=0o700, exist_ok=True)
     dest = os.path.join(retired, f"{app}-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}")
@@ -634,8 +739,11 @@ def redeploy(cfg):
     failed = []
     for app in sorted(cfg["apps"]):
         release = os.path.join(cfg["srv"], app, ".release")
-        if not os.path.isfile(os.path.join(release, "compose.yml")):
-            log(f"{app}: no kept release; it waits for its next CI deploy")
+        if not os.path.isfile(os.path.join(release, "hub.yml")):
+            if os.path.isfile(os.path.join(release, "compose.yml")):
+                log(f"{app}: its kept release is a compose.yml from the old door; it waits for its next CI deploy")
+            else:
+                log(f"{app}: no kept release; it waits for its next CI deploy")
             continue
         files = {}
         for name in BUNDLE_FILES:
@@ -672,7 +780,7 @@ def with_lock(cfg, app, fn):
 
 
 USAGE = """usage:
-  hub-deploy <app>            deploy; stdin is a tar of compose.yml [+ secrets.enc.env]
+  hub-deploy <app>            deploy; stdin is a tar of hub.yml [+ secrets.enc.env]
   hub-deploy --retire <app>   stop and archive an app already removed from apps.nix
   hub-deploy --restore        a fresh box: restore every app's data from restic
   hub-deploy --redeploy       a fresh box: deploy every app's kept release"""

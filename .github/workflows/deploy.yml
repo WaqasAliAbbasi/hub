@@ -15,11 +15,11 @@ on:
         description: "The app's name in hub's hosts/hub/apps.nix: its login on the box, and /srv/<project>"
         required: true
         type: string
-      compose-path:
-        description: "Path to the compose file in the calling repo"
+      manifest-path:
+        description: "Path to the app's hub.yml in the calling repo (docs/new-project.md): what the box turns into its compose file and routes"
         required: false
         type: string
-        default: compose.yml
+        default: hub.yml
       host:
         description: "Hostname the app serves (e.g. life.waqasali.dev), for the post-deploy check"
         required: true
@@ -35,7 +35,7 @@ on:
         type: string
         default: "[23][0-9][0-9]"
       build:
-        description: "Build and push an image from this repo. false for a compose file of pre-built images (e.g. FreshRSS)."
+        description: "Build and push an image from this repo. false for a hub.yml of pre-built images (e.g. FreshRSS)."
         required: false
         type: boolean
         default: true
@@ -146,7 +146,7 @@ jobs:
           IMAGE_TAG: sha-${{ github.sha }}
           PRE_DEPLOY_TARGET: ${{ inputs.pre-deploy-target }}
           SECRETS_PATH: ${{ inputs.secrets-path }}
-          COMPOSE_PATH: ${{ inputs.compose-path }}
+          MANIFEST_PATH: ${{ inputs.manifest-path }}
           PROJECT: ${{ inputs.project }}
           SSH_HOST: ${{ inputs.ssh-host }}
         run: |
@@ -165,12 +165,12 @@ jobs:
             export PRE_DEPLOY_IMAGE_TAG="$IMAGE_TAG"
           fi
 
-          # The bundle hub-deploy reads on stdin: exactly compose.yml and, if there
+          # The bundle hub-deploy reads on stdin: exactly hub.yml and, if there
           # is one, secrets.enc.env, at the top level of a tar.
           bundle=$(mktemp -d)
           # shellcheck disable=SC2016 # envsubst takes the names, unexpanded
-          envsubst '$IMAGE_TAG $PRE_DEPLOY_IMAGE_TAG' < "$COMPOSE_PATH" > "$bundle/compose.yml"
-          files=(compose.yml)
+          envsubst '$IMAGE_TAG $PRE_DEPLOY_IMAGE_TAG' < "$MANIFEST_PATH" > "$bundle/hub.yml"
+          files=(hub.yml)
           if [ -f "$SECRETS_PATH" ]; then
             cp "$SECRETS_PATH" "$bundle/secrets.enc.env"
             files+=(secrets.enc.env)
