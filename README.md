@@ -76,7 +76,9 @@ CI proves which repo and environment it is with GitHub's OIDC token (opkssh); no
 is minted, copied, or leaked. Each app is registered in `hosts/hub/apps.nix` — repo,
 its numeric id, a pinned uid, its hostnames — which creates its login, binds it to that
 repo's `production` environment (which you restrict to `main` in GitHub), and limits it
-to `hub-deploy <app>`. A compromised repo can't touch another app.
+to `hub-deploy <app>`. A compromised repo can't touch another app, nor its secrets:
+every app's `secrets.enc.env` names its app (`HUB_APP`), and the door decrypts none
+for any other.
 
 An app doesn't send a compose file. It sends `hub.yml`, a manifest that can only say
 safe things (images, environment, state under `./data`, routes to its own hostnames),
