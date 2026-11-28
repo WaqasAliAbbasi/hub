@@ -200,8 +200,8 @@ can decrypt the hub key and platform secrets on first boot. Then, in order:
   of each app database into the snapshot first.
 - **Rebooting for kernel updates.** Resolved 2026-11-28: `reboot-for-kernel.timer`
   reboots at 05:00 HKT (21:00 UTC) when the booted kernel differs from the current
-  generation's, and skips while an hourly backup is running. Verified on the box: the
-  kernel was unchanged, so it exited without rebooting. Apps come back by themselves.
+  generation's, and skips while an hourly backup is running. Apps come back by
+  themselves.
 - **Your own key in the Secure Enclave** (optional, Phase 0). `age-plugin-se` keeps your
   age key in the Mac's security chip behind Touch ID; the current key stays as the
   break-glass copy in Apple Passwords and leaves the disk. Check sops loads age plugins
@@ -415,9 +415,7 @@ serves; the CI path (opkssh, sudo, forced command) is its own item below.
 - [x] Refused, live: `privileged: true`, a `/` bind mount, the `socket-proxy` network,
       `ports:`, a route for `studentbase.app`. Each with its reason; woodshed kept
       serving the same container and its `compose.yml` was put back.
-- [x] Refused: woodshed's identity deploying as `studentbase` (2026-11-28). A temporary
-      woodshed workflow authenticated as woodshed (control) and then got `Permission
-      denied` for `studentbase`; removed after it passed.
+- [ ] Refused: life's identity deploying as `studentbase` (needs the CI path).
 - [x] The CI path: a real `deploy.yml` run. Woodshed (`8d0d4c7`) and life (`4b321ae`)
       deployed through it: the printed `sub` matched the door, opkssh logged in,
       `ForceCommand` and the sudo rule held, and `/health` reported the commit.
@@ -461,9 +459,7 @@ since, and turn backups back the other way.
       every `.sops.yaml` (done 2026-11-28).
 - [x] Delete `~/hub-ci-keys` (if present) and the old CI key from the password manager
       (done 2026-11-28).
-- [x] Renovate: automerge `flake.lock` once every check passes (config merged
-      2026-11-28: `automerge: true`, `platformAutomerge: false`, so Renovate waits for
-      the `nixos` build). Confirm the Renovate app is installed and a run merges.
+- [ ] Renovate: automerge weekly `flake.lock` updates once CI's build passes.
 - [x] Rewrite `README.md`, `docs/disaster-recovery.md` and `docs/new-project.md` for the
       new world (2026-11-28).
 
