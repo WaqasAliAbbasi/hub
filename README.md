@@ -209,11 +209,10 @@ purpose.
   GET-only filtered API (`socket-proxy` in `stacks/traefik/compose.yml`, on an
   `--internal` network), so compromising either yields container metadata and logs, not
   root on the host.
-- **`edge` is flat.** Anything on `edge` can reach anything else, and most of it
-  authenticates nothing from inside the perimeter. A workload that runs untrusted input
-  would need to sit alone with Traefik on a network of its own; the door only allows
-  `edge` today, so that needs a hub-side change before such a project is registered
-  (`docs/new-project.md`).
+- **Inside an app, nothing authenticates.** Each app's routed services share
+  `edge-<app>` with Traefik alone, and Dozzle sits on `admin` with Traefik alone, so no
+  app can reach another's containers, or Dozzle without its basic auth. Within one app,
+  though, any service can reach any other (`docs/new-project.md`).
 - **Backups are versioned, not immutable.** The box's readwrite Spaces key could
   `restic forget` everything; bucket versioning keeps deleted objects recoverable for 30
   days. The same key can still purge versions via the raw S3 API — Spaces has no object

@@ -20,10 +20,12 @@ services:
       # Named volume: Traefik writes acme.json at 0600 and refuses wider permissions.
       - acme:/acme
     # Traefik joins every routable network — it is the only thing that needs to
-    # reach all of them. A quarantined project (see docs/new-project.md) adds one
-    # here, then the stack unit is restarted to recreate the container onto it.
+    # reach all of them. `edge` is its own way in and out (ports, ACME); `admin` is
+    # where Dozzle sits. Each app's edge-<app> is added on the box from apps.nix
+    # (hosts/hub/stacks.nix, traefikAppNetworks), so no two apps share a network.
     networks:
       - edge
+      - admin
       - socket-proxy
     depends_on:
       - socket-proxy
@@ -63,6 +65,8 @@ volumes:
 
 networks:
   edge:
+    external: true
+  admin:
     external: true
   socket-proxy:
     external: true

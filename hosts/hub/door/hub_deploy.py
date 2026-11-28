@@ -100,15 +100,20 @@ MEMORY = re.compile(r"\d+[bkmg]?")
 USER = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*(?::[A-Za-z0-9_][A-Za-z0-9_.-]*)?")
 SIGNAL = re.compile(r"SIG[A-Z0-9+]+")
 # Loose on purpose (compose and the registry have the last word on what an image
-# reference is); it only keeps out whitespace, `$`, and a leading `-`.
+# reference is); it only keeps out whitespace, `$`, and a leading `-`. _image adds
+# the rules that matter.
 IMAGE = re.compile(r"[a-z0-9][A-Za-z0-9._/:@-]*")
+# The registry the box holds a credential for (door/default.nix, ghcr-auth). It reads
+# every private package its account can, so an app may pull only its own from there
+# (apps.nix `images`); anything else is pulled anonymously.
+CREDENTIALED_REGISTRY = "ghcr.io"
 
 RESTART = {"always", "unless-stopped", "on-failure", "no"}
 DEPENDS = {"started": "service_started", "healthy": "service_healthy", "completed": "service_completed_successfully"}
 # Middlewares a route may name, from stacks/traefik/dynamic. security-headers
 # isn't one: the websecure entry point applies it to every router already.
 MIDDLEWARES = {"admin-auth": "admin-auth@file"}
-# Platform names on `edge`, where a service's name is a DNS name.
+# Platform names, kept off every app's services so none can stand in for one.
 RESERVED = {"socket-proxy", "traefik", "dozzle"}
 
 
@@ -199,6 +204,24 @@ def _route(where, node, hosts):
     return route
 
 
+def _image(where, value, images):
+    _str(where, value, IMAGE)
+    name, _, digest = value.partition("@")
+    first, _, rest = name.partition("/")
+    tag = name.rfind(":") > name.rfind("/")
+    repo = name[:name.rfind(":")] if tag else name
+    # Without a tag or digest, Docker also takes a reference as an image id (or a
+    # prefix of one), which can be any image already on the box, another app's too.
+    if not (tag or digest) or name.startswith("sha256:"):
+        raise Refused(f"{where}: {value!r} must name a tag or a digest")
+    registry = first if rest and ("." in first or ":" in first or first == "localhost") else None
+    if registry and registry.split(":")[0].lower() == CREDENTIALED_REGISTRY:
+        if registry != CREDENTIALED_REGISTRY or repo not in images:
+            raise Refused(f"{where}: {value!r} is not one of this app's images "
+                          f"({', '.join(images) or 'none'}; apps.nix `images`)")
+    return value
+
+
 def _healthcheck(where, node):
     _mapping(where, node, required=("test",),
              optional=("interval", "timeout", "retries", "start_period", "start_interval"))
@@ -221,11 +244,12 @@ SERVICE_FIELDS = (
 )
 
 
-def _service(where, node, hosts):
+def _service(where, node, spec):
+    hosts = spec["hosts"]
     # mem_limit is required: one box, and no runaway container should OOM its neighbours.
     _mapping(where, node, required=("image", "mem_limit"), optional=SERVICE_FIELDS)
     svc = {
-        "image": _str(f"{where}.image", node["image"], IMAGE),
+        "image": _image(f"{where}.image", node["image"], spec.get("images", [])),
         "mem_limit": _str(f"{where}.mem_limit", node["mem_limit"], MEMORY),
         "restart": _str(f"{where}.restart", node.get("restart", "always")),
         "secrets": _bool(f"{where}.secrets", node.get("secrets", False)),
@@ -312,7 +336,7 @@ def parse_manifest(text, app, spec):
         _str("services", name, NAME)
         if name in RESERVED:
             raise Refused(f"service {name}: name is reserved for the platform")
-        manifest[name] = _service(f"service {name}", node, spec["hosts"])
+        manifest[name] = _service(f"service {name}", node, spec)
     for name, svc in manifest.items():
         for dep in svc.get("depends_on", {}):
             if dep not in manifest:
@@ -340,9 +364,17 @@ def _escape(value):
     return value
 
 
+def edge_network(app):
+    """The network between the app's routed services and Traefik, and nothing else:
+    created for each app in apps.nix, with Traefik attached (hosts/hub/stacks.nix).
+    Never one network for all apps: there, every service's name is a DNS name, so an
+    app's `postgres` could answer another app's lookups of its own `postgres`."""
+    return f"edge-{app}"
+
+
 def edge_alias(app, service):
-    """The name Traefik reaches a routed service by on `edge`. Unique, and no app
-    can claim another's: names can't contain `--`, and only the door sets aliases."""
+    """The name Traefik reaches a routed service by on its edge network. Unique, and
+    no app can claim another's: names can't contain `--`, and only the door sets aliases."""
     return f"{app}--{service}"
 
 
@@ -380,8 +412,8 @@ def render_compose(manifest, app, spec, app_dir):
             mounts.append({"type": "volume", "source": vol, "target": target})
         if mounts:
             out["volumes"] = mounts
-        # Every service is on the app's own network. Only a routed one joins edge,
-        # under a name only the door hands out.
+        # Every service is on the app's own network. Only a routed one joins the app's
+        # edge network, which only Traefik shares, under a name only the door hands out.
         out["networks"] = {"default": {}}
         if svc["routes"]:
             routed = True
@@ -391,7 +423,7 @@ def render_compose(manifest, app, spec, app_dir):
         services[name] = out
     compose = {"name": app, "services": services}
     if routed:
-        compose["networks"] = {"edge": {"external": True, "name": "edge"}}
+        compose["networks"] = {"edge": {"external": True, "name": edge_network(app)}}
     if volumes:
         compose["volumes"] = {v: {} for v in sorted(volumes)}
     return _escape(compose)

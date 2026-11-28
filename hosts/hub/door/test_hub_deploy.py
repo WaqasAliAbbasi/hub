@@ -23,10 +23,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 
 SPECS = {
     "studentbase": {"hosts": ["studentbase.app", "www.studentbase.app", "api.studentbase.app"],
-                    "preDeploy": "migrate"},
-    "life": {"hosts": ["life.waqasali.dev"]},
-    "woodshed": {"hosts": ["woodshed.waqasali.dev"]},
-    "freshrss": {"hosts": ["read.waqasali.dev"]},
+                    "preDeploy": "migrate", "images": ["ghcr.io/waqasaliabbasi/studentbase"]},
+    "life": {"hosts": ["life.waqasali.dev"], "images": ["ghcr.io/waqasaliabbasi/life"]},
+    "woodshed": {"hosts": ["woodshed.waqasali.dev"], "images": ["ghcr.io/waqasaliabbasi/woodshed"]},
+    "freshrss": {"hosts": ["read.waqasali.dev"], "images": ["ghcr.io/waqasaliabbasi/freshrss"]},
 }
 
 
@@ -90,6 +90,12 @@ class RealApps(unittest.TestCase):
                     self.assertNotIn("ports", svc)
                     self.assertEqual(set(svc["networks"]) - {"default", "edge"}, set())
                     self.assertEqual("edge" in svc["networks"], bool(manifest[name]["routes"]))
+                if "edge" in config.get("networks", {}):
+                    # The app's own network to Traefik, never one shared with other apps:
+                    # on a shared one, a service named `postgres` would answer for
+                    # another app's `postgres`.
+                    self.assertEqual(config["networks"]["edge"]["name"], f"edge-{app}")
+                    self.assertTrue(config["networks"]["edge"]["external"])
 
     def test_studentbase(self):
         manifest, config = render("studentbase")
@@ -223,6 +229,30 @@ class Refusals(unittest.TestCase):
     def test_unsubstituted_image(self):
         self.refused(fixture("life").replace("life:sha-abc", "life:${IMAGE_TAG}"), "image")
 
+    def test_other_apps_image(self):
+        # The box's GHCR credential reads every private package; an app gets only its own.
+        for image in ["ghcr.io/waqasaliabbasi/studentbase:sha-abc",
+                      "ghcr.io/waqasaliabbasi/studentbase@sha256:" + "a" * 64,
+                      "ghcr.io/waqasaliabbasi/life-other:sha-abc",
+                      "ghcr.io/someone-else/private:1",
+                      "GHCR.IO/waqasaliabbasi/life:sha-abc",
+                      "ghcr.io:443/waqasaliabbasi/life:sha-abc"]:
+            with self.subTest(image=image):
+                self.refused(mutate(lambda d: web(d).__setitem__("image", image)), "image")
+
+    def test_image_needs_tag_or_digest(self):
+        # A bare name or an id can resolve to an image already on the box, another app's
+        # included, by its id rather than its name.
+        for image in ["redis", "abc123def456", "sha256:" + "a" * 64]:
+            with self.subTest(image=image):
+                self.refused(mutate(lambda d: web(d).__setitem__("image", image)), "image")
+
+    def test_public_images(self):
+        for image in ["redis:8-alpine", "docker.io/library/postgres:17", "quay.io/x/y:1",
+                      "postgres@sha256:" + "a" * 64, "localhost:5000/x:1"]:
+            with self.subTest(image=image):
+                parse(mutate(lambda d: web(d).__setitem__("image", image)))
+
     def test_mem_limit_required(self):
         self.refused(mutate(lambda d: web(d).pop("mem_limit")), "`mem_limit` is required")
 
@@ -255,7 +285,7 @@ class Refusals(unittest.TestCase):
 class Binds(unittest.TestCase):
     def test_nested_in_one_release(self):
         text = mutate(lambda d: d["services"].__setitem__("other", {
-            "image": "x", "mem_limit": "1m", "data": {"/x": "x"}}))
+            "image": "x:1", "mem_limit": "1m", "data": {"/x": "x"}}))
         binds = hd.bind_sources(parse(text), "/srv/life/data")
         with self.assertRaisesRegex(Refused, "nest"):
             hd.check_binds(binds, "/srv/life/data", [])

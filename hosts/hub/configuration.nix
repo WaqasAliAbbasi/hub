@@ -23,7 +23,8 @@ let
   backups = true;
 
   # Targeted prunes, not `docker system prune`: that also removes unused networks, and
-  # `edge` is `external` in every stack, so losing it while a stack is down strands it.
+  # the platform's and apps' networks are `external` in every stack, so losing one
+  # while a stack is down strands it.
   docker-prune = pkgs.writeShellApplication {
     name = "docker-prune";
     runtimeInputs = [ docker ];
@@ -198,9 +199,12 @@ in
     };
   };
 
-  # The shared networks every stack declares as `external`. socket-proxy is
-  # --internal: no route out, and only containers explicitly attached (Traefik,
-  # Dozzle) can reach the filtered Docker API on it.
+  # The platform networks the stacks declare as `external` (each app's edge-<app> is
+  # added in door/default.nix). `edge` is Traefik's way in and out: its published ports
+  # and ACME need a network that isn't --internal. socket-proxy and admin are
+  # --internal, and only containers explicitly attached can reach anything on them:
+  # the filtered Docker API (Traefik, Dozzle), and Dozzle (Traefik), which has no
+  # login of its own and must sit where no app can reach it.
   systemd.services.docker-networks = {
     description = "Create the shared Docker networks";
     requires = [ "docker.service" ];
@@ -214,6 +218,7 @@ in
     script = ''
       docker network inspect edge >/dev/null 2>&1 || docker network create edge
       docker network inspect socket-proxy >/dev/null 2>&1 || docker network create --internal socket-proxy
+      docker network inspect admin >/dev/null 2>&1 || docker network create --internal admin
     '';
   };
 

@@ -37,8 +37,24 @@ let
     done
   '';
 
+  # Traefik on every app's edge network (created in door/default.nix), on top of
+  # stacks/traefik/compose.yml. Generated from apps.nix, so registering an app attaches
+  # Traefik to its network: the reload recreates Traefik onto it.
+  traefikAppNetworks =
+    let
+      networks = map (name: "edge-${name}") (lib.attrNames (import ./apps.nix));
+    in
+    pkgs.writeText "traefik-app-networks.json" (
+      builtins.toJSON {
+        services.traefik.networks = lib.genAttrs networks (_: { });
+        networks = lib.genAttrs networks (_: {
+          external = true;
+        });
+      }
+    );
+
   # environment is what the unit passes to compose; prepare runs before every
-  # `up -d`, start and reload.
+  # `up -d`, start and reload; extraFiles are compose files layered over the stack's.
   stacks = {
     traefik = {
       environment = {
@@ -46,6 +62,7 @@ let
         DYNAMIC_DIR = dynamicDir;
       };
       prepare = installDynamic;
+      extraFiles = [ traefikAppNetworks ];
     };
     dozzle = { };
   };
@@ -65,7 +82,12 @@ let
   stackUnit =
     name: stack:
     let
-      compose = "${lib.getExe docker} compose -f ${stackSource name}/compose.yml";
+      compose = lib.concatStringsSep " " (
+        [
+          "${lib.getExe docker} compose -f ${stackSource name}/compose.yml"
+        ]
+        ++ map (f: "-f ${f}") (stack.extraFiles or [ ])
+      );
       up = "${compose} up -d --remove-orphans --wait --wait-timeout 120";
     in
     {
