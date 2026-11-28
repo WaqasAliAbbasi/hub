@@ -69,7 +69,10 @@ let
       hubKey = config.sops.secrets.hub_age_key.path;
       srv = "/srv";
       dataUid = config.users.users.apps.uid;
+      dataGid = config.users.groups.apps.gid;
       lockDir = "/run/hub-deploy";
+      # Where Traefik's file provider reads (hosts/hub/stacks.nix).
+      routesDir = config.systemd.services.stack-traefik.environment.DYNAMIC_DIR;
       dockerConfig = "/var/lib/hub-deploy/docker";
     }
   );
@@ -115,6 +118,17 @@ let
 in
 {
   system.checks = [ tests ];
+
+  # hub-deploy builds network aliases and Traefik router names as
+  # `<app>--<service>`, which only stay unique while no name holds a `--`.
+  assertions = [
+    {
+      assertion = lib.all (name: builtins.match "[a-z0-9]+(-[a-z0-9]+)*" name != null) (
+        lib.attrNames apps
+      );
+      message = "apps.nix: app names are lowercase letters and digits, joined by single dashes";
+    }
+  ];
   environment.systemPackages = [ hubDeploy ];
 
   # One login per app. Not in `docker`, no password, no keys of its own: the only way

@@ -1,6 +1,6 @@
 # Adding a new project
 
-An app is its own repo with a `compose.yml` and a deploy workflow, plus **one entry in
+An app is its own repo with a `hub.yml` and a deploy workflow, plus **one entry in
 hub's `hosts/hub/apps.nix`**. That entry is the whole registration: it creates the app's
 login on the box, binds it to the repo's `production` environment, and limits it to
 `hub-deploy <app>`. There are no deploy keys and no secrets in CI.
@@ -24,16 +24,18 @@ myproject = {
   re-created repo of the same name can't inherit the login.
 - `uid` is the login's uid (group `door`, gid 2100). Pick an unused one; the assertion in
   `configuration.nix` keeps 33 (FreshRSS data) and 999 (Postgres data) free.
-- `hosts` is an allowlist. A Traefik router of this app may only name these hostnames,
-  so one app can't claim another's.
+- `hosts` is an allowlist. A route in this app's `hub.yml` may only name these
+  hostnames, so one app can't claim another's.
 
 The app's repo needs a GitHub **environment named `production`**, with a deployment
 branch policy that allows only `main`. The reusable workflow runs its job in that
 environment, and the token's `sub` proves it.
 
-## 2. Compose file
+## 2. hub.yml
 
-At `compose.yml` in the app's repo:
+An app doesn't send the box a compose file. It sends `hub.yml`, a manifest that can only
+say safe things; the door writes the compose file and the Traefik routes from it. At
+`hub.yml` in the app's repo:
 
 ```yaml
 name: myproject
@@ -41,65 +43,72 @@ name: myproject
 services:
   web:
     image: ghcr.io/waqasaliabbasi/myproject:${IMAGE_TAG}
-    restart: always
-    volumes:
-      - ./data:/app/data
-    labels:
-      - traefik.enable=true
-      - traefik.http.routers.myproject.rule=Host(`myproject.waqasali.dev`)
-      - traefik.http.routers.myproject.tls.certresolver=le
-      - traefik.http.services.myproject.loadbalancer.server.port=3000
-    networks:
-      - edge
+    environment:
+      PORT: 3000
+    data:
+      /app/data: .            # /srv/myproject/data, backed up
+    routes:
+      - hosts: [myproject.waqasali.dev]
+        port: 3000
     mem_limit: 512m
-    security_opt:
-      - no-new-privileges:true
-
-networks:
-  edge:
-    external: true
 ```
 
 - `name:` must equal the app key in `apps.nix`.
 - The image tag is the literal `${IMAGE_TAG}`; the workflow substitutes the git SHA it
-  built. A rollback is re-running an old workflow run.
-- State under `./data`; the backup walks `/srv/*/data`, and a named volume is invisible
-  to it.
-- `mem_limit` on every service: one box, no HA, and no runaway container should OOM its
-  neighbours.
+  built. A rollback is re-running an old workflow run. Every other `$` in the file is
+  literal: the door escapes it, so compose never interpolates.
 - `*.waqasali.dev` is a wildcard record already pointing at the box, so Traefik obtains
   the certificate with no DNS change.
 
-### What the door allows
+### What a service can say
 
-`hub-deploy` policy-checks the compose file before starting anything, and **fails
-closed**. In particular it refuses:
+That's the whole list: any other key is refused, and so are YAML anchors and duplicate keys.
 
-- `privileged`, host `network`/`pid`/`ipc`/`userns`, `cap_add`, `devices`, disabling
-  seccomp or AppArmor, and missing `no-new-privileges`;
-- the Docker socket, the `socket-proxy` network, and that reserved name as a service
-  name or network alias;
-- any bind mount outside `./data` (other than the managed `.env`), and nested or
-  symlinked binds;
-- published `ports` — everything goes through Traefik;
-- `build:` (images only), `env_file` other than `.env`, `include`, `extends`;
-- named volumes or networks that set `name`, `external` (other than `edge`) or driver
-  options;
-- Traefik labels it doesn't recognise or that are baked into an image instead of the
-  Compose file, router/service/middleware names other than `<app>` or `<app>-*`,
-  routes to another app's hostnames, `server.url`, and `forwardauth`.
-- any `COMPOSE_*`/`DOCKER_*` variables in the secrets file.
+| Key | Meaning |
+|---|---|
+| `image` | required |
+| `mem_limit` | required, e.g. `512m`: one box, and no runaway container should OOM its neighbours |
+| `command`, `entrypoint` | a string or a list of strings |
+| `environment` | a mapping. Quote `yes`/`no`/`true`: YAML reads them as booleans |
+| `secrets: true` | the service gets the app's decrypted `secrets.enc.env` (step 4) |
+| `depends_on` | `{other: started \| healthy \| completed}` |
+| `healthcheck` | `test`, `interval`, `timeout`, `retries`, `start_period`, `start_interval` |
+| `restart` | `always` (the default), `unless-stopped`, `on-failure` or `"no"` |
+| `user`, `working_dir`, `cpus`, `init`, `read_only`, `stop_grace_period`, `stop_signal` | as in compose |
+| `data` | `{<path in container>: <dir under ./data>}`; `.` is `./data` itself. Backed up |
+| `volumes` | `{<path in container>: <name>}`, the named volume `<app>_<name>`. **Not** backed up |
+| `tmpfs` | a list of paths in the container |
+| `routes` | a list of `{hosts, port, path?, priority?, middlewares?}` |
 
-The checks run on `docker compose config`, and the refusals are covered by tests in
-`hosts/hub/door/`.
+A route's `hosts` must be in the app's `apps.nix` `hosts`. `path` is a plain prefix
+(`/api`), `priority` a number (higher wins), and `middlewares` may only be
+`[admin-auth]` (basic auth; security headers apply to every route already).
+
+What the door sets, whatever the app says:
+
+- every service is on the app's own network, and only a service with `routes` also
+  joins `edge`, under the name `<app>--<service>` that Traefik routes to: a database
+  without routes is unreachable from Traefik and other projects;
+- `no-new-privileges` on every service; no published ports, capabilities, devices,
+  host namespaces, labels, or builds;
+- bind mounts only under `./data`, never nested (counting the running release's
+  mounts) and never through a symlink;
+- the Traefik routers: `Host()` rules on the app's own hostnames, TLS from Let's Encrypt,
+  on `websecure`, to the app's own services. Traefik reads app routes only from these
+  files; labels, in compose or baked into an image, route nothing.
+
+The door's tests in `hosts/hub/door/` run every real app's `hub.yml` through the real
+`docker compose config`, and each refusal is a test.
+
+For running the app locally, keep a `compose.yml` of your own if it helps; the box never
+reads it.
 
 ### Networks and isolation
 
-Internal networks you declare in the app's own compose are fine (a database off `edge`,
-for example). But `edge` is the **only** external network the door allows. A whole
-project that must not see its neighbours — an agent with a shell, user-submitted code —
-is **not supported through the door yet**: it would need a hub change (create a shared
-network, attach Traefik to it, extend the door's allowlist). Until that exists, don't
+Every app's services share a network of their own, and routed services also sit on
+`edge`. A whole project that must not see its neighbours on `edge` (an agent with a
+shell, user-submitted code) is **not supported through the door yet**: it would need a
+hub change (a network of its own with Traefik attached). Until that exists, don't
 register an untrusted workload.
 
 ### Writing to ./data
@@ -108,6 +117,10 @@ hub-deploy creates a missing `/srv/<app>/data` owned by uid 1000. Restored data 
 its original numeric owner (Postgres 999, FreshRSS 33). If an image runs as a different
 non-root user and can't write to a fresh `./data`, set `user: "1000:1000"` on the
 service; the symptom is a permission error looping under `restart: always`.
+
+A `data` directory that doesn't exist yet is created by Docker, as root. If a non-root
+image needs to write a subdirectory such as `./data/uploads`, mount `.` and let the app
+create the subdirectory itself, or create it once by hand.
 
 ## 3. Deploy workflow
 
@@ -138,7 +151,7 @@ jobs:
 ```
 
 No secrets. The workflow builds and pushes the image, logs in with `opkssh` using the
-OIDC token, sends `compose.yml` and `secrets.enc.env` (still encrypted) over SSH as its
+OIDC token, sends `hub.yml` and `secrets.enc.env` (still encrypted) over SSH as its
 app login, and the login's forced command does the rest.
 
 ### `/health`
@@ -156,7 +169,7 @@ off-the-shelf image), only the status of `health-path` is checked.
 
 ## 4. Secrets (only if the app needs them)
 
-Commit them encrypted beside the compose file. In the app repo, add the **hub key** —
+Commit them encrypted beside `hub.yml`. In the app repo, add the **hub key** —
 public half at `hosts/hub/keys/hub.age.pub` in this repo — as a second recipient:
 
 ```yaml
@@ -175,8 +188,10 @@ sops secrets.enc.env        # or: sops updatekeys secrets.enc.env
 ```
 
 The workflow sends `secrets.enc.env` as is (the default `secrets-path`); the box
-decrypts it with the hub key to `/srv/<app>/.env` at 0600 before `up -d`, so
-`env_file: .env` just works. CI never sees plaintext and holds no decryption key.
+decrypts it with the hub key to `/srv/<app>/secrets.env` at 0600 before `up -d`, and
+each service with `secrets: true` gets it as its environment. CI never sees plaintext
+and holds no decryption key. It's only ever the containers' environment: compose
+doesn't read it for its own settings.
 
 If you're migrating an old app, delete its `HUB_SSH_HOST`, `HUB_SSH_KEY` and
 `SOPS_AGE_KEY` repo secrets; none are used any more.
@@ -188,18 +203,16 @@ aborts the deploy with production untouched. Because the previous release is sti
 serving, a migration must be backwards-compatible: expand/contract, never a rename in
 one step.
 
-Declare the service in the app's compose, behind a profile so `up -d` never starts it:
+Declare the service in the app's `hub.yml`:
 
 ```yaml
   migrate:
     image: ghcr.io/waqasaliabbasi/myproject:${PRE_DEPLOY_IMAGE_TAG}
     command: ["./bin/migrate"]
-    profiles: [migrate]
-    env_file: .env
+    secrets: true
     depends_on:
-      postgres:
-        condition: service_healthy
-    restart: "no"
+      postgres: healthy
+    mem_limit: 512m
 ```
 
 and name it in `apps.nix`:
@@ -208,8 +221,9 @@ and name it in `apps.nix`:
   preDeploy = "migrate";
 ```
 
-(The profile is required: `up -d` would otherwise start it a second time, concurrently
-with the app it just migrated.)
+The door puts that service behind a profile, so `up -d` never starts it a second time,
+and sets `restart: "no"`: a migration that fails stays failed and fails the deploy. It
+can't have routes.
 
 If the migration tooling can't ship in the runtime image — usually it's a devDependency
 stripped from it — add a Dockerfile stage and pass it as `pre-deploy-target` to the
@@ -239,7 +253,8 @@ certificate, and every later deploy is a push.
    ssh root@ssh.waqasali.dev hub-deploy --retire <project>
    ```
 
-   It stops the containers (`down`, volumes kept), deletes the decrypted `.env`, and
+   It removes its routes, stops the containers (`down`, volumes kept), deletes the
+   decrypted `secrets.env`, and
    moves `/srv/<project>` to `/srv/.retired/<project>-<timestamp>`. It refuses while the
    app is still in `apps.nix`, so a deploy can't recreate it mid-retire.
 3. Clean up outside the box: DNS records, OAuth apps, API keys, repo secrets.

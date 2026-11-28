@@ -1,9 +1,9 @@
-"""Tests for hub-deploy's policy. Run in the Nix build (door/default.nix), so the
+"""Tests for hub-deploy's door. Run in the Nix build (door/default.nix), so the
 system doesn't build if one fails; locally: `python3 -m unittest` in this dir.
 
-testdata/ holds snapshots of the real apps' compose files: they must pass. Every
-refusal the policy promises is one mutation of them that must fail. The config
-side runs the real `docker compose config`, so these test what compose will do.
+testdata/ holds the real apps' hub.yml files: they must pass, and the compose
+file the door writes from each must be one the real `docker compose config`
+accepts and reads as intended. Every refusal is one mutation of them that must fail.
 """
 
 import json
@@ -21,11 +21,12 @@ from hub_deploy import Refused
 DOCKER = os.environ.get("DOCKER", "docker")
 HERE = os.path.dirname(os.path.abspath(__file__))
 
-HOSTS = {
-    "studentbase": ["studentbase.app", "www.studentbase.app", "api.studentbase.app"],
-    "life": ["life.waqasali.dev"],
-    "woodshed": ["woodshed.waqasali.dev"],
-    "freshrss": ["read.waqasali.dev"],
+SPECS = {
+    "studentbase": {"hosts": ["studentbase.app", "www.studentbase.app", "api.studentbase.app"],
+                    "preDeploy": "migrate"},
+    "life": {"hosts": ["life.waqasali.dev"]},
+    "woodshed": {"hosts": ["woodshed.waqasali.dev"]},
+    "freshrss": {"hosts": ["read.waqasali.dev"]},
 }
 
 
@@ -35,30 +36,39 @@ def fixture(app):
         return f.read().replace("${IMAGE_TAG}", "sha-abc").replace("${PRE_DEPLOY_IMAGE_TAG}", "sha-abc-migrate")
 
 
-def check(text, app, env="X=1\n"):
-    """The whole policy, as hub-deploy runs it, in a throwaway /srv/<app>."""
-    hd.check_raw(text, app)
+def parse(text, app="life"):
+    return hd.parse_manifest(text, app, SPECS[app])
+
+
+def compose_config(manifest, app, up_only=False):
+    """The compose file the door writes for manifest, as `docker compose` reads it,
+    with the throwaway /srv it was written in shown as /srv."""
     with tempfile.TemporaryDirectory() as srv:
         app_dir = os.path.join(srv, app)
         os.makedirs(os.path.join(app_dir, "data"))
-        with open(os.path.join(app_dir, "compose.yml"), "w") as f:
-            f.write(text)
-        with open(os.path.join(app_dir, ".env"), "w") as f:
-            f.write(env)
-        hd.check_env(env)
+        path = os.path.join(app_dir, "compose.yml")
+        compose = hd.render_compose(manifest, app, SPECS[app], app_dir)
+        with open(path, "w") as f:
+            yaml.safe_dump(compose, f, sort_keys=False)
+        with open(os.path.join(app_dir, hd.SECRETS_FILE), "w") as f:
+            f.write("SECRET=1\n")
         result = subprocess.run(
-            [DOCKER, "compose", "--project-name", app, "--project-directory", app_dir,
-             "-f", os.path.join(app_dir, "compose.yml"), "--profile", "*", "config", "--format", "json"],
-            env={"PATH": os.environ.get("PATH", ""), "HOME": os.environ.get("HOME", srv)}, capture_output=True, text=True,
+            [DOCKER, "compose", "--project-name", app, "--project-directory", app_dir, "-f", path,
+             *([] if up_only else ["--profile", "*"]), "config", "--format", "json"],
+            env={"PATH": os.environ.get("PATH", ""), "HOME": os.environ.get("HOME", srv)},
+            capture_output=True, text=True,
         )
         if result.returncode != 0:
-            raise Refused(f"compose config failed: {result.stderr}")
-        binds = hd.check_config(json.loads(result.stdout), app, HOSTS[app], app_dir)
-        hd.check_binds(binds, os.path.join(app_dir, "data"), [])
-        return binds
+            raise AssertionError(f"compose config failed: {result.stderr}")
+        return json.loads(result.stdout.replace(srv, "/srv"))
 
 
-def mutate(app, fn):
+def render(app, text=None):
+    manifest = parse(fixture(app) if text is None else text, app)
+    return manifest, compose_config(manifest, app)
+
+
+def mutate(fn, app="life"):
     """The fixture with fn(doc) applied."""
     doc = yaml.safe_load(fixture(app))
     fn(doc)
@@ -69,77 +79,186 @@ def web(doc):
     return doc["services"]["web"]
 
 
-class RealAppsPass(unittest.TestCase):
-    def test_each_app(self):
-        for app in HOSTS:
+class RealApps(unittest.TestCase):
+    def test_each_app_renders_valid_compose(self):
+        for app in SPECS:
             with self.subTest(app=app):
-                check(fixture(app), app)
+                manifest, config = render(app)
+                for name, svc in config["services"].items():
+                    self.assertEqual(svc["security_opt"], ["no-new-privileges:true"])
+                    self.assertNotIn("labels", svc)
+                    self.assertNotIn("ports", svc)
+                    self.assertEqual(set(svc["networks"]) - {"default", "edge"}, set())
+                    self.assertEqual("edge" in svc["networks"], bool(manifest[name]["routes"]))
+
+    def test_studentbase(self):
+        manifest, config = render("studentbase")
+        svcs = config["services"]
+        self.assertEqual(svcs["web"]["networks"]["edge"]["aliases"], ["studentbase--web"])
+        self.assertNotIn("edge", svcs["postgres"]["networks"])
+        self.assertEqual(svcs["migrate"]["profiles"], ["pre-deploy"])
+        self.assertEqual(svcs["migrate"]["restart"], "no")
+        self.assertEqual(svcs["web"]["depends_on"]["postgres"]["condition"], "service_healthy")
+        [mount] = svcs["postgres"]["volumes"]
+        self.assertEqual((mount["type"], mount["source"], mount["target"]),
+                         ("bind", "/srv/studentbase/data/postgres", "/var/lib/postgresql/data"))
+        # compose config reads env_file into environment.
+        self.assertEqual(svcs["web"]["environment"]["SECRET"], "1")
+        self.assertNotIn("SECRET", svcs["redis"].get("environment") or {})
+        # `up -d` doesn't start the pre-deploy service.
+        self.assertNotIn("migrate", compose_config(manifest, "studentbase", up_only=True)["services"])
+
+        routes = hd.render_routes(manifest, "studentbase")["http"]
+        self.assertEqual(routes["routers"]["studentbase--web--0"], {
+            "rule": "Host(`api.studentbase.app`)", "entryPoints": ["websecure"],
+            "tls": {"certResolver": "le"}, "service": "studentbase--web--8080", "priority": 100,
+        })
+        self.assertEqual(routes["routers"]["studentbase--web--1"]["rule"],
+                         "Host(`studentbase.app`) || Host(`www.studentbase.app`)")
+        self.assertEqual(routes["services"]["studentbase--web--3000"],
+                         {"loadBalancer": {"servers": [{"url": "http://studentbase--web:3000"}]}})
+
+    def test_life_volume_and_data(self):
+        _, config = render("life")
+        mounts = {m["target"]: m for m in config["services"]["web"]["volumes"]}
+        self.assertEqual(mounts["/app/state"]["source"], "/srv/life/data")
+        self.assertEqual(mounts["/app/audio"]["type"], "volume")
+        # The same volume the old compose file made, so the podcasts survive.
+        self.assertEqual(config["volumes"]["audio"]["name"], "life_audio")
+        self.assertEqual(config["services"]["web"]["environment"]["PORT"], "3000")
+
+    def test_dollars_are_literal(self):
+        text = mutate(lambda d: web(d)["environment"].update(X="${HOME}", Y="$$a"))
+        _, config = render("life", text)
+        env = config["services"]["web"]["environment"]
+        # Not interpolated: config writes a literal `$` back out escaped, as `$$`.
+        self.assertEqual((env["X"], env["Y"]), ("$${HOME}", "$$$$a"))
+
+    def test_path_and_middleware(self):
+        text = mutate(lambda d: web(d)["routes"].append(
+            {"hosts": ["life.waqasali.dev"], "port": 9000, "path": "/admin", "middlewares": ["admin-auth"]}))
+        router = hd.render_routes(parse(text), "life")["http"]["routers"]["life--web--1"]
+        self.assertEqual(router["rule"], "(Host(`life.waqasali.dev`)) && PathPrefix(`/admin`)")
+        self.assertEqual(router["middlewares"], ["admin-auth@file"])
+
+    def test_no_routes(self):
+        text = mutate(lambda d: web(d).pop("routes"))
+        manifest, config = render("life", text)
+        self.assertIsNone(hd.render_routes(manifest, "life"))
+        self.assertEqual(list(config["networks"]), ["default"])
 
 
 class Refusals(unittest.TestCase):
-    def refused(self, text, app="life", pattern=None, env="X=1\n"):
-        with self.assertRaises(Refused) as ctx:
-            check(text, app, env)
-        if pattern:
-            self.assertRegex(str(ctx.exception), pattern)
+    def refused(self, text, pattern, app="life"):
+        with self.assertRaisesRegex(Refused, pattern):
+            parse(text, app)
 
-    def service_key(self, key, value, pattern=None):
-        self.refused(mutate("life", lambda d: web(d).__setitem__(key, value)), pattern=pattern or key)
-
-    # Escapes from the container.
-    def test_privileged(self):
-        self.service_key("privileged", True)
-
-    def test_host_namespaces(self):
-        for key in ("network_mode", "pid", "ipc", "userns_mode"):
+    def test_compose_keys(self):
+        # Everything that would escape the container or reach outside the app:
+        # hub.yml has no way to say any of it.
+        for key, value in [
+            ("privileged", True), ("network_mode", "host"), ("pid", "host"), ("ipc", "host"),
+            ("userns_mode", "host"), ("cap_add", ["SYS_ADMIN"]), ("devices", ["/dev/sda"]),
+            ("security_opt", ["seccomp:unconfined"]), ("ports", ["8080:3000"]), ("build", "."),
+            ("container_name", "x"), ("volumes_from", ["platform-traefik-1"]), ("labels", ["a=b"]),
+            ("networks", ["socket-proxy"]), ("env_file", "/etc/shadow"), ("label_file", "/etc/shadow"),
+            ("extends", {"file": "/srv/studentbase/compose.yml", "service": "web"}),
+            ("profiles", ["x"]), ("hostname", "socket-proxy"), ("x-anything", 1),
+        ]:
             with self.subTest(key=key):
-                self.service_key(key, "host")
+                self.refused(mutate(lambda d: web(d).__setitem__(key, value)), f"`{key}` is not allowed")
 
-    def test_cap_add(self):
-        self.service_key("cap_add", ["SYS_ADMIN"])
+    def test_top_level_keys(self):
+        for key in ("include", "networks", "volumes", "x-common"):
+            with self.subTest(key=key):
+                self.refused(mutate(lambda d: d.__setitem__(key, {})), f"`{key}` is not allowed")
 
-    def test_devices(self):
-        self.service_key("devices", ["/dev/sda:/dev/sda"])
+    def test_name_mismatch(self):
+        self.refused(mutate(lambda d: d.__setitem__("name", "studentbase")), "must be 'life'")
 
-    def test_security_opt_weakened(self):
-        self.service_key("security_opt", ["seccomp:unconfined"], "security_opt")
+    def test_other_apps_host(self):
+        self.refused(mutate(lambda d: web(d)["routes"][0].__setitem__("hosts", ["studentbase.app"])),
+                     "not one of this app's hostnames")
 
-    def test_security_opt_missing(self):
-        self.refused(mutate("life", lambda d: web(d).pop("security_opt")), pattern="security_opt")
+    def test_rule_injection(self):
+        for path in ["/x`) || PathPrefix(`/", "x", "/a b", "/${x}"]:
+            with self.subTest(path=path):
+                self.refused(mutate(lambda d: web(d)["routes"][0].__setitem__("path", path)), "path")
 
-    def test_ports(self):
-        self.service_key("ports", ["8080:3000"])
+    def test_unknown_middleware(self):
+        for mw in ["forwardauth", "dozzle@docker", "security-headers"]:
+            with self.subTest(mw=mw):
+                self.refused(mutate(lambda d: web(d)["routes"][0].__setitem__("middlewares", [mw])), "middlewares")
 
-    def test_build(self):
-        self.service_key("build", ".")
+    def test_route_keys(self):
+        for key, value in [("url", "http://socket-proxy:2375"), ("service", "api@internal"),
+                           ("entryPoints", ["internal"]), ("rule", "HostRegexp(`.+`)")]:
+            with self.subTest(key=key):
+                self.refused(mutate(lambda d: web(d)["routes"][0].__setitem__(key, value)), f"`{key}`")
 
-    def test_container_name(self):
-        self.service_key("container_name", "studentbase-web-1")
+    def test_data_outside(self):
+        for rel in ["..", "../studentbase", "/etc", "x/../..", ".hidden", "a//b", ""]:
+            with self.subTest(rel=rel):
+                self.refused(mutate(lambda d: web(d)["data"].__setitem__("/x", rel)), "under ./data")
 
-    def test_volumes_from(self):
-        self.service_key("volumes_from", ["platform-traefik-1"])
+    def test_bad_targets(self):
+        for target in ["relative", "/a/../b", "/a//b"]:
+            with self.subTest(target=target):
+                self.refused(mutate(lambda d: web(d)["data"].__setitem__(target, "x")), "absolute path")
 
-    def test_unknown_key(self):
-        self.service_key("label_file", "/etc/shadow")
+    def test_mounted_twice(self):
+        self.refused(mutate(lambda d: web(d)["volumes"].__setitem__("/app/state", "other")), "mounted twice")
 
-    # Mounts.
-    def test_docker_socket(self):
-        self.refused(mutate("life", lambda d: web(d)["volumes"].append("/var/run/docker.sock:/sock")), pattern="outside")
+    def test_volume_name(self):
+        for name in ["platform_acme", "/", "a--b", "Audio"]:
+            with self.subTest(name=name):
+                self.refused(mutate(lambda d: web(d)["volumes"].__setitem__("/app/audio", name)), "not allowed")
 
-    def test_host_path(self):
-        self.refused(mutate("life", lambda d: web(d)["volumes"].append("/etc:/host-etc:ro")), pattern="outside")
+    def test_service_names(self):
+        for name, pattern in [("a--b", "not allowed"), ("Web", "not allowed"), ("-x", "not allowed"),
+                              ("socket-proxy", "reserved"), ("traefik", "reserved")]:
+            with self.subTest(name=name):
+                self.refused(mutate(lambda d: d["services"].__setitem__(name, d["services"].pop("web"))), pattern)
 
-    def test_dotdot(self):
-        self.refused(mutate("life", lambda d: web(d)["volumes"].append("./data/../../studentbase/data:/x")),
-                     pattern="outside")
+    def test_unsubstituted_image(self):
+        self.refused(fixture("life").replace("life:sha-abc", "life:${IMAGE_TAG}"), "image")
 
-    def test_env_bind(self):
-        self.refused(mutate("life", lambda d: web(d)["volumes"].append("./.env:/x")), pattern="outside")
+    def test_mem_limit_required(self):
+        self.refused(mutate(lambda d: web(d).pop("mem_limit")), "`mem_limit` is required")
 
-    def test_nested_binds(self):
-        def fn(d):
-            d["services"]["other"] = dict(web(d), labels=[], volumes=["./data/x:/x"])
-        self.refused(mutate("life", fn), pattern="nest")
+    def test_env(self):
+        self.refused(mutate(lambda d: web(d)["environment"].__setitem__("A-B", "x")), "environment")
+        self.refused(mutate(lambda d: web(d)["environment"].__setitem__("FLAG", True)), "quote it")
+
+    def test_restart_unquoted_no(self):
+        self.refused(mutate(lambda d: web(d).__setitem__("restart", False)), "quote it")
+
+    def test_depends_on(self):
+        self.refused(mutate(lambda d: web(d).__setitem__("depends_on", {"nope": "started"})), "isn't a service")
+        self.refused(mutate(lambda d: web(d).__setitem__("depends_on", {"web": "ready"})), "must be one of")
+
+    def test_duplicate_keys(self):
+        text = fixture("life").replace("    secrets: true\n", "    secrets: true\n    secrets: true\n", 1)
+        self.refused(text, "duplicate")
+
+    def test_anchors(self):
+        text = fixture("life").replace("  web:\n", "  web: &web\n", 1) + "  other: *web\n"
+        self.refused(text, "anchors")
+
+    def test_pre_deploy(self):
+        self.refused(mutate(lambda d: d["services"].pop("migrate"), "studentbase"),
+                     "no such service", "studentbase")
+        self.refused(mutate(lambda d: d["services"]["migrate"].__setitem__(
+            "routes", [{"hosts": ["studentbase.app"], "port": 1}]), "studentbase"), "can't have routes", "studentbase")
+
+
+class Binds(unittest.TestCase):
+    def test_nested_in_one_release(self):
+        text = mutate(lambda d: d["services"].__setitem__("other", {
+            "image": "x", "mem_limit": "1m", "data": {"/x": "x"}}))
+        binds = hd.bind_sources(parse(text), "/srv/life/data")
+        with self.assertRaisesRegex(Refused, "nest"):
+            hd.check_binds(binds, "/srv/life/data", [])
 
     def test_symlink_in_data(self):
         with tempfile.TemporaryDirectory() as srv:
@@ -155,146 +274,86 @@ class Refusals(unittest.TestCase):
             with self.assertRaisesRegex(Refused, "nest"):
                 hd.check_binds([os.path.join(data, "x")], data, [data])
 
-    def test_bind_propagation(self):
-        def fn(d):
-            web(d)["volumes"] = [{"type": "bind", "source": "./data", "target": "/app/state",
-                                  "bind": {"propagation": "rshared"}}]
-        self.refused(mutate("life", fn), pattern="bind options")
 
-    # Volumes and networks that belong to someone else.
-    def test_volume_renamed(self):
-        self.refused(mutate("life", lambda d: d["volumes"].__setitem__("audio", {"name": "platform_acme"})),
-                     pattern="volume audio")
+class FakeDeploy(hd.Deploy):
+    """The deploy with docker and sops replaced: records compose commands."""
 
-    def test_volume_external(self):
-        self.refused(mutate("life", lambda d: d["volumes"].__setitem__("audio", {"external": True})),
-                     pattern="volume audio")
+    def __init__(self, cfg, app, fail_on=None):
+        super().__init__(cfg, app)
+        self.calls, self.fail_on = [], fail_on
 
-    def test_volume_driver_opts(self):
-        opts = {"driver_opts": {"type": "none", "o": "bind", "device": "/"}}
-        self.refused(mutate("life", lambda d: d["volumes"].__setitem__("audio", opts)), pattern="volume audio")
+    def run(self, *args, capture=False):
+        self.calls.append(args)
+        if self.fail_on and self.fail_on in args:
+            raise subprocess.CalledProcessError(1, ["docker", "compose", *args])
+        return ""
 
-    def test_socket_proxy_network(self):
-        def fn(d):
-            d["networks"]["socket-proxy"] = {"external": True}
-            web(d)["networks"].append("socket-proxy")
-        self.refused(mutate("life", fn), pattern="external network")
+    def decrypt(self, ciphertext):
+        return "SECRET=1\n"
 
-    def test_socket_proxy_service_name(self):
-        self.refused(mutate("life", lambda d: d["services"].__setitem__("socket-proxy", d["services"].pop("web"))),
-                     pattern="reserved")
-
-    def test_socket_proxy_alias(self):
-        def fn(d):
-            web(d)["networks"] = {"edge": {"aliases": ["socket-proxy"]}}
-        self.refused(mutate("life", fn), pattern="reserved")
-
-    def test_network_renamed(self):
-        def fn(d):
-            d["networks"]["mine"] = {"name": "studentbase_default"}
-            web(d)["networks"].append("mine")
-        self.refused(mutate("life", fn), pattern="name")
-
-    # Files compose would read.
-    def test_env_file_elsewhere(self):
-        self.service_key("env_file", "/etc/shadow", "env_file")
-
-    def test_include(self):
-        self.refused("include: [/etc/other.yml]\n" + fixture("life"), pattern="include")
-
-    def test_extends(self):
-        self.service_key("extends", {"file": "/srv/studentbase/compose.yml", "service": "web"})
-
-    def test_duplicate_keys(self):
-        text = fixture("life").replace("    env_file: .env\n", "    env_file: .env\n    env_file: .env\n", 1)
-        self.refused(text, pattern="duplicate")
-
-    def test_name_mismatch(self):
-        self.refused(mutate("life", lambda d: d.__setitem__("name", "studentbase")), pattern="name")
-
-    def test_compose_settings_in_secrets(self):
-        self.refused(fixture("life"), env="COMPOSE_PROFILES=*\n", pattern="COMPOSE_PROFILES")
-
-    # Traefik: other apps' traffic, and things Traefik can reach.
-    def label(self, label, pattern=None):
-        self.refused(mutate("life", lambda d: web(d)["labels"].append(label)), pattern=pattern)
-
-    def test_other_apps_host(self):
-        self.label("traefik.http.routers.life-x.rule=Host(`studentbase.app`)", "studentbase.app")
-
-    def test_host_free_rule(self):
-        self.label("traefik.http.routers.life-x.rule=PathPrefix(`/`)", "must start with Host")
-
-    def test_or_after_and(self):
-        self.label("traefik.http.routers.life-x.rule=Host(`life.waqasali.dev`) && Path(`/a`) || PathPrefix(`/`)",
-                   "inside parentheses")
-
-    def test_hostregexp(self):
-        self.label("traefik.http.routers.life-x.rule=HostRegexp(`.+`)", "must start with Host")
-
-    def test_other_apps_router_name(self):
-        self.label("traefik.http.routers.studentbase-web.rule=Host(`life.waqasali.dev`)", "named life")
-
-    def test_route_to_other_service(self):
-        self.label("traefik.http.routers.life.service=dozzle@docker", "own services")
-
-    def test_route_to_internal(self):
-        self.label("traefik.http.routers.life.service=api@internal", "own services")
-
-    def test_server_url(self):
-        self.label("traefik.http.services.life.loadbalancer.server.url=http://socket-proxy:2375", "not allowed")
-
-    def test_forwardauth(self):
-        self.label("traefik.http.middlewares.life-a.forwardauth.address=http://socket-proxy:2375", "middleware type")
-
-    def test_tcp_router(self):
-        self.label("traefik.tcp.routers.life.rule=HostSNI(`*`)", "not allowed")
-
-    def test_other_label(self):
-        self.label("com.docker.compose.project=studentbase", "not allowed")
-
-    def test_entrypoints(self):
-        self.label("traefik.http.routers.life.entrypoints=internal", "not allowed")
+    def mounted_now(self):
+        return []
 
 
-class Allowed(unittest.TestCase):
-    def test_rules(self):
-        hosts = ["a.example", "b.example"]
-        for rule in [
-            "Host(`a.example`)",
-            "Host(`a.example`) || Host(`b.example`)",
-            "(Host(`a.example`) || Host(`b.example`)) && PathPrefix(`/api`)",
-            "Host(`a.example`) && (Path(`/x`) || Path(`/y`))",
-            "Host(`a.example`) && !PathPrefix(`/admin`)",
-        ]:
-            with self.subTest(rule=rule):
-                hd.check_rule(rule, hosts)
+class DeployFlow(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = self.tmp.name
+        self.routes = os.path.join(root, "routes")
+        os.mkdir(self.routes)
+        self.cfg = {"apps": SPECS, "srv": os.path.join(root, "srv"), "routesDir": self.routes,
+                    "dockerConfig": "/x", "docker": "docker", "dataUid": os.getuid(),
+                    "dataGid": os.getgid()}
+        os.mkdir(self.cfg["srv"])
+        self.dir = os.path.join(self.cfg["srv"], "studentbase")
+        self.files = {"hub.yml": fixture("studentbase"), "secrets.enc.env": "ENC"}
 
-    def test_file_middleware(self):
-        check(mutate("life", lambda d: web(d)["labels"].append("traefik.http.routers.life.middlewares=admin-auth@file")),
-              "life")
+    def tearDown(self):
+        self.tmp.cleanup()
 
+    def read(self, *path):
+        with open(os.path.join(*path)) as f:
+            return f.read()
 
-class Images(unittest.TestCase):
-    def inspect(self, image):
-        deploy = hd.Deploy({"srv": "/srv", "docker": "docker", "dockerConfig": "/x"}, "life", spec={})
-        result = subprocess.CompletedProcess([], 0, stdout=json.dumps([image]))
-        with mock.patch.object(hd.subprocess, "run", return_value=result):
-            deploy.check_images({"services": {"web": {"image": "example:latest"}}})
+    def test_deploy(self):
+        os.makedirs(self.dir)
+        with open(os.path.join(self.dir, ".env"), "w") as f:  # left by the old door
+            f.write("OLD=1\n")
+        d = FakeDeploy(self.cfg, "studentbase")
+        d.deploy(self.files)
+        self.assertIn(("run", "--rm", "-T", "migrate"), d.calls)
+        self.assertEqual(d.calls[-1][0], "up")
+        self.assertEqual(yaml.safe_load(self.read(self.dir, "compose.yml"))["name"], "studentbase")
+        self.assertEqual(self.read(self.dir, "secrets.env"), "SECRET=1\n")
+        self.assertEqual(os.stat(os.path.join(self.dir, "secrets.env")).st_mode & 0o777, 0o600)
+        self.assertEqual(sorted(os.listdir(self.dir)), [".release", "compose.yml", "data", "secrets.env"])
+        self.assertEqual(sorted(os.listdir(os.path.join(self.dir, ".release"))),
+                         ["deployed-at", "hub.yml", "secrets.enc.env"])
+        self.assertEqual(os.listdir(self.routes), ["app-studentbase.yml"])
+        routes = yaml.safe_load(self.read(self.routes, "app-studentbase.yml"))
+        self.assertIn("studentbase--web--0", routes["http"]["routers"])
 
-    def test_traefik_image_label(self):
-        image = {"Config": {"Labels": {"traefik.http.routers.studentbase.rule": "Host(`studentbase.app`)"}}}
-        with self.assertRaisesRegex(Refused, "image label"):
-            self.inspect(image)
+    def test_failed_migration_puts_everything_back(self):
+        os.makedirs(self.dir)
+        for name, content in (("compose.yml", "old\n"), (".env", "OLD=1\n")):
+            with open(os.path.join(self.dir, name), "w") as f:
+                f.write(content)
+        with self.assertRaises(subprocess.CalledProcessError):
+            FakeDeploy(self.cfg, "studentbase", fail_on="run").deploy(self.files)
+        self.assertEqual(sorted(os.listdir(self.dir)), [".env", "compose.yml", "data"])
+        self.assertEqual(self.read(self.dir, "compose.yml"), "old\n")
+        self.assertEqual(os.listdir(self.routes), [])
 
-    def test_other_image_metadata(self):
-        for image in [
-            {},
-            {"Config": {"Labels": None}},
-            {"Config": {"Labels": {"org.opencontainers.image.source": "example"}}},
-        ]:
-            with self.subTest(image=image):
-                self.inspect(image)
+    def test_secrets_missing(self):
+        with self.assertRaisesRegex(Refused, "no secrets.enc.env"):
+            FakeDeploy(self.cfg, "studentbase").deploy({"hub.yml": self.files["hub.yml"]})
+
+    def test_routes_removed(self):
+        with open(os.path.join(self.routes, "app-life.yml"), "w") as f:
+            f.write("old\n")
+        text = mutate(lambda d: web(d).pop("routes"))
+        FakeDeploy(self.cfg, "life").deploy({"hub.yml": text, "secrets.enc.env": "ENC"})
+        self.assertEqual(os.listdir(self.routes), [])
 
 
 class Bundle(unittest.TestCase):
@@ -314,15 +373,15 @@ class Bundle(unittest.TestCase):
         return buf
 
     def test_ok(self):
-        files = hd.read_bundle(self.tar([("compose.yml", b"name: x\n", "file"),
+        files = hd.read_bundle(self.tar([("hub.yml", b"name: x\n", "file"),
                                          ("secrets.enc.env", b"A=b\n", "file")]))
-        self.assertEqual(set(files), {"compose.yml", "secrets.enc.env"})
+        self.assertEqual(set(files), {"hub.yml", "secrets.enc.env"})
 
     def test_refused(self):
         for entries in (
-            [("compose.yml", "/etc/shadow", "link")],
-            [("compose.yml", b"x", "file"), ("../../etc/cron.d/x", b"x", "file")],
-            [("compose.yml", b"x", "file"), ("compose.yml", b"y", "file")],
+            [("hub.yml", "/etc/shadow", "link")],
+            [("hub.yml", b"x", "file"), ("./compose.yml", b"x", "file")], [("hub.yml", b"x", "file"), ("../../etc/cron.d/x", b"x", "file")],
+            [("hub.yml", b"x", "file"), ("hub.yml", b"y", "file")],
             [("secrets.enc.env", b"x", "file")],
         ):
             with self.subTest(entries=[e[0] for e in entries]):

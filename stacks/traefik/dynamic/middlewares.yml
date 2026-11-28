@@ -1,5 +1,6 @@
 # Only real dynamic config belongs in this directory — Traefik's file provider
-# parses everything here, so a stray file gets logged as a config error. The
+# parses every .yml here, so a stray one gets logged as a config error. On the box
+# these are copied to /var/lib/traefik-dynamic as platform-*.yml (stacks.nix). The
 # basic-auth users file lives one level up, at stacks/traefik/admin-users.
 
 http:

@@ -29,7 +29,7 @@ platform; each app's repo owns its app. Only the door between them changes.
 | The OS: users, sshd, Docker, timers, the deploy door | `flake.nix`, `hosts/hub/` | comin, pulling hub's `main` |
 | Platform stacks (Traefik, socket-proxy, Dozzle) | `stacks/*/compose.yml` | systemd units declared in Nix |
 | Platform secrets | sops files here, encrypted to you + the box | sops-nix → `/run/secrets` (tmpfs) |
-| Apps: `compose.yml`, `secrets.enc.env` | **each app's own repo** | the app's CI, through the deploy door |
+| Apps: `hub.yml`, `secrets.enc.env` | **each app's own repo** | the app's CI, through the deploy door |
 | App secrets | the app's repo, encrypted to you + the **hub key** | decrypted only by the box, at deploy |
 | Data | `/srv/<app>/data` | restic → Spaces hourly; auto-restored on a fresh box |
 
@@ -44,14 +44,16 @@ app CI                                     box
 ──────                                     ───
 build + push image (unchanged)
 opkssh login github     (GitHub vouches for the repo; no stored key)
-ssh <app>@hub ── stdin: compose.yml ─────► the login for that repo can run one thing:
+ssh <app>@hub ── stdin: hub.yml ─────────► the login for that repo can run one thing:
                  (tag filled in)            `sudo hub-deploy <its app>`. No shell, no
                  + secrets.enc.env          forwarding, not in `docker`. hub-deploy, as root:
                    (still encrypted)         1. takes a per-app lock
-                                             2. runs the policy check
+                                             2. reads hub.yml (refusing what it can't say)
                                              3. decrypts secrets with the hub key
-                                             4. pull → migrate (old release serving) → up -d
-                                             5. keeps the release in /srv/<app>/.release
+                                             4. writes compose.yml, pull → migrate (old
+                                                release serving) → up -d
+                                             5. writes the app's Traefik routes
+                                             6. keeps the release in /srv/<app>/.release
 ◄──────────────── log + exit code ─────────
 wait for /health to report the new SHA
 ```
@@ -71,27 +73,31 @@ wait for /health to report the new SHA
 - **Image pulls** use one read-only packages token on the box (a sops secret), so a rebuilt
   box can redeploy everything by itself.
 
-**Policy check**, run on every deploy before anything starts. It refuses:
-- `privileged`; host `network`, `pid`, `ipc` or `userns`; `cap_add`; `devices`
-- `security_opt` that disables seccomp or AppArmor
-- the Docker socket, and the `socket-proxy` network
-- any bind mount outside the app's own `./data`, other than `.env`
-- published `ports` (everything goes through Traefik)
-- `build:` (images only)
-- anything not on its allowlist of compose keys and Traefik labels (it allows what's
-  listed rather than refusing what's known to be bad), and in particular:
-  - Traefik routes to another app's hostnames, routers or services named outside
-    `<app>`/`<app>-*`, routes into another provider's service (`dozzle@docker`,
-    `api@internal`), `server.url` (could point at the socket proxy), `forwardauth`
-  - named volumes or networks that set their own `name`, `external` (other than `edge`)
-    or driver options
-  - bind mounts that nest (a container could swap a subdirectory for a symlink to `/`),
-    counting the running release's, or that are already symlinks
-  - `env_file` other than `.env`, `include`, `extends`; `COMPOSE_*`/`DOCKER_*` in secrets
-  - no `security_opt: [no-new-privileges:true]`
+**Generated, not checked.** The door used to take each app's `compose.yml` and
+allowlist its way back to safety: compose keys, Traefik labels, rules parsed with
+regexes, image labels, nested binds, `COMPOSE_*` in `.env`. Each new compose key or
+Traefik feature was another way round it. Now an app sends `hub.yml`, which can only say
+safe things (images, environment, state under `./data`, named volumes, healthchecks,
+and routes to its own hostnames: docs/new-project.md has the whole list), and the
+door writes the compose file and the routes itself:
 
-The checks run on `docker compose config` output (compose's own reading of the file);
-tests in `hosts/hub/door/` cover every refusal and run in the Nix build.
+- every service gets `no-new-privileges` and the app's own network; only a routed
+  service joins `edge`, under the alias `<app>--<service>`. Names can't contain `--`,
+  so no app can take another's alias or router names;
+- bind mounts only under `./data`, never nested (counting the running release's) or
+  through a symlink: the one check that stays, because it's about the disk, not the file;
+- no ports, capabilities, devices, host namespaces, labels, builds, `env_file`,
+  `include` or `extends`: there's no way to say them;
+- every `$` is escaped, so compose interpolates nothing, and the secrets are
+  `secrets.env`, which compose never reads for its own settings (`.env` it would);
+- routes are a file per app in Traefik's file provider directory
+  (`/var/lib/traefik-dynamic/app-<app>.yml`): `Host()` on the app's own hostnames,
+  `PathPrefix` from a plain path, TLS, `websecure`, the app's own service. Traefik's
+  Docker provider only sees the platform's stacks (`constraints` in `traefik.yml`), so a
+  label, in compose or baked into an image, routes nothing.
+
+Tests in `hosts/hub/door/` run every real app's `hub.yml` through the real
+`docker compose config` and cover each refusal; they run in the Nix build.
 
 It fails closed, and the running release keeps serving.
 
@@ -462,6 +468,13 @@ since, and turn backups back the other way.
 - [ ] Renovate: automerge weekly `flake.lock` updates once CI's build passes.
 - [x] Rewrite `README.md`, `docs/disaster-recovery.md` and `docs/new-project.md` for the
       new world (2026-11-28).
+- [ ] The door takes `hub.yml` and writes compose and routes itself (2026-11-28; see
+      *The deploy door*). Rollout, in order: commit each app's `hub.yml` (its
+      `hosts/hub/door/testdata/<app>.yml`) and drop any `compose-path:` from its
+      deploy workflow; merge hub; then deploy every app once, straight away. Until an
+      app's first deploy through the new door it has **no route** (Traefik's Docker
+      provider no longer reads app labels), and its kept `.release` is still a
+      `compose.yml` that a fresh-box redeploy skips.
 
 ### Every six months
 
