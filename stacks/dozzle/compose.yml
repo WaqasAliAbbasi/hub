@@ -3,7 +3,7 @@ name: dozzle
 services:
   dozzle:
     # Digest-pinned, same policy as every image not built by us.
-    image: amir20/dozzle:v8@sha256:0df89c904da71e94a0c9ed3c89a890f01488321b5f10ac1e0c0bedcead9af6e4
+    image: amir20/dozzle:v11@sha256:74600d62dd73a72a5d36fbd0c98af649203df921d74310b7ed383ef63392358e
     restart: always
     environment:
       # Filtered API via the platform stack's socket proxy — an internet-facing
