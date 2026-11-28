@@ -123,9 +123,16 @@ newest snapshot.
 ## Upkeep
 
 - **Every six months**: the NixOS release upgrade as a reviewed PR, release notes read.
-- **Every six months**: a rebuild drill. Stop the apps, back up, delete the box and
-  rebuild it from nothing (`make apply`, `bin/install-box`); every app should come back
-  with no clicks. Not yet done on this box.
+- **Every six months**: a rebuild drill. Last done 2026-11-28: about 14 minutes down,
+  of which the restore took 44s and the redeploy 54s. On the box, stop every app
+  container except Postgres (the backup dumps it running), `systemctl start
+  backup.service`, check the snapshot has each app's `data` and `.release`, the
+  SQLite copies and the dump, then stop Postgres. From here,
+  `terraform apply -replace=hcloud_server.hub` (through `sops exec-env
+  terraform/secrets.enc.env`; the plan should touch only the server), then
+  `bin/install-box`. Watch `hub-restore` and `hub-redeploy`, then check every
+  hostname. If disko's `mkfs` can't find a `/dev/disk/by-partlabel/…` path, that's
+  a race; rerun `bin/install-box` against the installer it left running.
 - **Weekly**: Renovate's PR, and its `flake.lock` update, which automerges once CI builds.
 
 ## Open
