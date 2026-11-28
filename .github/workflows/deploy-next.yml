@@ -1,9 +1,10 @@
-name: deploy (NixOS box)
+name: deploy (next box)
 
-# The deploy for the NixOS hub box (docs/nixos-migration.md, "The deploy door").
-# Not in use until cutover: until then apps call deploy.yml, which deploys onto the
-# old box. Switching an app is changing `deploy.yml@main` to `deploy-nixos.yml@main`
-# in its caller, and granting `id-token: write`.
+# The deploy for hub-next, the box that replaces the current one (see the "deploy
+# door" in docs/nixos-migration.md). Not in use until cutover: until then apps call
+# deploy.yml, which deploys onto the current box. At cutover this file replaces
+# deploy.yml, so callers keep `deploy.yml@main`; they grant `id-token: write` and drop
+# the SSH and age-key secrets.
 #
 # What it doesn't need, unlike deploy.yml: an SSH key, the CI age key, or a GHCR
 # login on the box. GitHub's OIDC token says which repo (and environment) this is;

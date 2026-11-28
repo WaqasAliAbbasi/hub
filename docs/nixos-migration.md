@@ -193,6 +193,10 @@ can decrypt the hub key and platform secrets on first boot. Then, in order:
 
 ## Open decisions
 
+- **Rebooting for kernel updates** (before cutover). comin switches to a new generation
+  without rebooting, so a kernel fix only takes effect at the next boot; nothing reboots
+  the box today. Likely: reboot at a fixed quiet hour when the booted kernel differs from
+  the current generation's (apps come back by themselves). Needs the hour.
 - **Your own key in the Secure Enclave** (optional, Phase 0). `age-plugin-se` keeps your
   age key in the Mac's security chip behind Touch ID; the current key stays as the
   break-glass copy in Apple Passwords and leaves the disk. Check sops loads age plugins
@@ -335,12 +339,12 @@ can decrypt the hub key and platform secrets on first boot. Then, in order:
       commits only, admins included; no PR requirement, so direct pushes still work if
       signed. `~/.ssh/id_ed25519` is registered on GitHub as a signing key.
 - [x] New deploy workflow, prepared, not switched on (2026-11-28):
-      `.github/workflows/deploy-nixos.yml`. Build → push → opkssh 0.20.0 (release binary,
+      `.github/workflows/deploy-next.yml`. Build → push → opkssh 0.20.0 (release binary,
       checksum pinned) → `tar compose.yml secrets.enc.env | ssh <app>@ssh.waqasali.dev`
       (host key pinned) → wait until `/health` reports this commit. No SSH key, no age
       key, no GHCR login on the box. It prints the token's `sub` claim (never the token)
-      for checking the door's match. Switching an app at cutover: `deploy.yml@main` →
-      `deploy-nixos.yml@main` in its caller, plus `id-token: write` in its permissions;
+      for checking the door's match. At cutover it replaces `deploy.yml` (callers keep
+      `deploy.yml@main`; they add `id-token: write` and drop the SSH and age-key secrets);
       StudentBase's `pre-deploy-service` input goes (it's `preDeploy` in `apps.nix`).
       Checked: actionlint clean; a bundle built as the workflow builds it passes
       `hub-deploy`'s reader and raw check. (Built on macOS, `tar` adds `._*` entries,
@@ -353,12 +357,26 @@ can decrypt the hub key and platform secrets on first boot. Then, in order:
 
 ### Phase 3: New box (old box untouched)
 
-- [ ] Terraform: `hcloud_primary_ip` v4 + v6 (`auto_delete = false`) and
-      `hcloud_server.hub_nixos` (cx33, fsn1, same firewall). Put the IPv6 /64 in the config.
-- [ ] Install with nixos-anywhere (`--build-on remote`, host key via `--extra-files`).
-- [ ] Pin the old `hub-admin` **public** key in Terraform so the old server still plans clean.
-- [ ] Point `HUB_SSH_HOST` at a hostname (e.g. `ssh.waqasali.dev`, already covered by the
-      wildcard) so it never needs changing again.
+- [x] Terraform (2026-11-28, `terraform/hub-next.tf`): Primary IPs `hub-v4` (2.31.71.76) and
+      `hub-v6` (2a01:4f8:c015:1d73::/64, the box takes ::1), no auto-delete, delete
+      protection on; server `hub-next` (cx33, fsn1, the `hub` firewall), renamed `hub` in
+      Phase 6. Terraform names say nothing about the OS on the box, on purpose. Stayed in
+      Falkenstein: Singapore is ~4x the price for the same size, and the MCP traffic comes
+      from Anthropic's servers, not Hong Kong.
+- [x] The old `hub-admin` public key pinned (`terraform/keys/hub-admin-omarchy.pub`, read
+      back from state; it's rendered into the old server's `user_data`, so anything else
+      means "replace the server"). `make plan` works on this Mac again. The local
+      `.terraform` cache pointed at the abandoned K3s state; re-initialised with
+      `-reconfigure` (never `-migrate-state`).
+- [x] `ssh.waqasali.dev` → the Primary IPs: where `deploy-next.yml` reaches the box. It
+      replaces "point `HUB_SSH_HOST` at a hostname": the old deploys keep their secret
+      until cutover, and the new workflow doesn't use it.
+- [x] While there: the StudentBase CAA record (`letsencrypt.org`), committed in `2cf576e`
+      but never applied (DigitalOcean wants the issuer with a trailing dot). Every
+      certificate on the domain was already Let's Encrypt.
+- [ ] Install, on the 26.11 channel (decided 2026-11-28: it's branched, the release is
+      days away, and rehearsal outlasts that; 26.05 ends 2026-12-31). `stateVersion =
+      "26.11"`. nixos-anywhere `--build-on remote`, host key via `--extra-files`.
 
 ### Phase 4: Rehearse
 
@@ -370,8 +388,10 @@ can decrypt the hub key and platform secrets on first boot. Then, in order:
 - [ ] Refused: `privileged: true`, a host bind mount, the `socket-proxy` network, `ports:`,
       and life's identity deploying as `studentbase`.
 - [ ] A failing migration leaves the old release serving.
-- [ ] Delete the new box and rebuild it from nothing; every app comes back with no clicks.
-      This is the test that matters.
+- [ ] ~~Delete the new box and rebuild it from nothing~~ moved to just after cutover
+      (Phase 5, step 7): the box doesn't back up until then (`backups = false` in
+      `configuration.nix`, decided 2026-11-28), so there's nothing of its own to rebuild
+      from. Its first boot does restore the old box's data, which tests the restore half.
 
 ### Phase 5: Cut over (about 15 minutes, at a quiet hour; tell StudentBase users)
 
@@ -381,9 +401,15 @@ can decrypt the hub key and platform secrets on first boot. Then, in order:
 3. Terraform: wildcard, StudentBase and oalevelnotes records → the Primary IPs. TTL is 300s.
 4. Merge the new `deploy.yml`; delete `HUB_SSH_KEY` and `SOPS_AGE_KEY` from every repo.
 5. Check every hostname; deploy each app once through CI.
-6. Power off the old box. **Don't delete it.**
+6. Backups move: old box `systemctl disable --now backup.timer`; new box `backups = true`
+   (pushed, signed; comin applies it), then run `backup` once by hand and check the
+   snapshot. Power off the old box. **Don't delete it.**
+7. The test that matters: delete the new box and rebuild it from nothing
+   (`make apply`, `bin/install-box`); every app comes back with no clicks. A planned
+   delete, so stop the apps and back up first. The old box is still there, powered off.
 
-Rollback: power the old box on, revert DNS and `deploy.yml`, rsync back anything written since.
+Rollback: power the old box on, revert DNS and `deploy.yml`, rsync back anything written
+since, and turn backups back the other way.
 
 ### Phase 6: Retire (1–2 weeks later)
 

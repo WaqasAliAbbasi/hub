@@ -5,7 +5,7 @@
     # Stable channel. Moving to the next one is the twice-yearly release upgrade: a
     # reviewed PR with the release notes read. Within a channel, Renovate refreshes
     # flake.lock weekly, which is how security fixes arrive.
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
 
     # Declarative disk layout, used by nixos-anywhere at install time.
     disko = {

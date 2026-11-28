@@ -19,8 +19,9 @@ let
   docker = config.virtualisation.docker.package;
   github = "https://token.actions.githubusercontent.com";
 
-  # nixpkgs 26.05 has 0.14.0; GitHub Actions support and the permission checks
-  # on /etc/opk have moved on a lot since. Drop this once nixpkgs catches up.
+  # nixpkgs 26.11 has 0.17.0 (26.05 had 0.14.0); GitHub Actions support and the
+  # permission checks on /etc/opk have moved on since. Drop this once nixpkgs has
+  # 0.20.0 or later.
   opkssh = pkgs.opkssh.overrideAttrs (_: rec {
     version = "0.20.0";
     src = pkgs.fetchFromGitHub {

@@ -30,7 +30,8 @@ resource "digitalocean_record" "studentbase_caa_issue" {
   name   = "@"
   flags  = 0
   tag    = "issue"
-  value  = "letsencrypt.org"
+  # DigitalOcean wants the issuer as an FQDN, trailing dot included.
+  value  = "letsencrypt.org."
   ttl    = 3600
 }
 

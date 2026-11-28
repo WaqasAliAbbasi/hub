@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+# Installs the hub box from nothing, over whatever OS the server booted with:
+#
+#   bin/install-box 2.31.71.76
+#
+# ERASES THE SERVER'S DISK. Refuses unless the address is what ssh.waqasali.dev
+# resolves to (terraform/hub-next.tf), so it can't be pointed at the old box.
+#
+# nixos-anywhere boots the server into an installer, partitions it (hosts/hub/
+# disko.nix), builds the system on the server itself (it's x86_64, unlike this
+# Mac), and installs it with the box's host key from this repo. With that key the
+# box can decrypt its own secrets on first boot, and then rebuilds itself: restore
+# from backups, redeploy every app (docs/nixos-migration.md, "Deleting the box").
+#
+# The host key is decrypted here and piped into the container: it never lands on
+# this Mac's disk. Your SSH agent is forwarded for the first login (Docker
+# Desktop's /run/host-services/ssh-auth.sock).
+set -euo pipefail
+
+ip=${1:?usage: bin/install-box <ip>}
+repo=$(cd "$(dirname "$0")/.." && pwd)
+image=docker.io/nixos/nix:2.35.6
+# 1.13.0, pinned to its commit.
+nixos_anywhere=github:nix-community/nixos-anywhere/bad98b0685cf47eaeadcaf6787da8b51cf025693
+
+expected=$(dig +short A ssh.waqasali.dev | tail -1)
+if [ "$ip" != "$expected" ]; then
+  echo "refusing: $ip is not ssh.waqasali.dev ($expected)" >&2
+  exit 1
+fi
+
+echo "This erases $ip and installs the hub box on it. Type the address again to go on:"
+read -r confirm
+[ "$confirm" = "$ip" ] || { echo "not confirmed" >&2; exit 1; }
+
+sops decrypt --input-type binary --output-type binary "$repo/hosts/hub/ssh_host_ed25519_key.enc" |
+  docker run --rm -i \
+    --platform linux/amd64 \
+    -v hub-nix:/nix \
+    -v hub-nix-cache:/root/.cache \
+    -v "$repo:/hub:ro" \
+    -v /run/host-services/ssh-auth.sock:/run/ssh-agent \
+    -e SSH_AUTH_SOCK=/run/ssh-agent \
+    -e NIX_CONFIG=$'experimental-features = nix-command flakes\nfilter-syscalls = false' \
+    "$image" sh -euc '
+      # The files nixos-anywhere copies onto the new root before first boot.
+      extra=$(mktemp -d)
+      install -d -m 755 "$extra/etc/ssh"
+      (umask 077; cat > "$extra/etc/ssh/ssh_host_ed25519_key")
+      install -m 644 /hub/hosts/hub/keys/ssh_host_ed25519_key.pub "$extra/etc/ssh/"
+
+      # The same filtered copy of the repo bin/nix uses.
+      mkdir /src
+      tar -C /hub --exclude=./.git --exclude=./.jj --exclude=./terraform/.terraform -cf - . |
+        tar -C /src -xf -
+      cd /src
+
+      nix run "$0" -- \
+        --flake .#hub \
+        --build-on remote \
+        --extra-files "$extra" \
+        --target-host "root@$1"
+    ' "$nixos_anywhere" "$ip"
+
+# From now on the box presents the host key pinned in this repo.
+key=$(cut -d" " -f1,2 "$repo/hosts/hub/keys/ssh_host_ed25519_key.pub")
+for host in "$ip" ssh.waqasali.dev; do
+  ssh-keygen -R "$host" >/dev/null 2>&1 || true
+  echo "$host $key" >> ~/.ssh/known_hosts
+done
+echo "Installed. ssh root@ssh.waqasali.dev"
