@@ -18,6 +18,8 @@ let
   apps = import ../apps.nix;
   docker = config.virtualisation.docker.package;
   github = "https://token.actions.githubusercontent.com";
+  # WaqasAliAbbasi's numeric id, which every app repo's `sub` carries.
+  githubOwnerId = 12442986;
 
   # nixpkgs 26.11 has 0.17.0 (26.05 had 0.14.0); GitHub Actions support and the
   # permission checks on /etc/opk have moved on since. Drop this once nixpkgs has
@@ -160,7 +162,15 @@ in
     # repo restricts to `main` (so no other branch's workflow can claim it).
     authorizations = lib.mapAttrsToList (name: app: {
       user = name;
-      principal = "repo:${app.repo}:environment:production";
+      # GitHub's `sub` names the owner and repo with their numeric ids, e.g.
+      # repo:WaqasAliAbbasi@12442986/woodshed@1358282311:environment:production, so a
+      # renamed or re-created repo of the same name can't inherit the login.
+      principal =
+        let
+          owner = builtins.head (lib.splitString "/" app.repo);
+          name = lib.last (lib.splitString "/" app.repo);
+        in
+        "repo:${owner}@${toString githubOwnerId}/${name}@${toString app.repoId}:environment:production";
       issuer = github;
     }) apps;
   };
