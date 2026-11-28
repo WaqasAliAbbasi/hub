@@ -472,6 +472,32 @@ class Restore(unittest.TestCase):
         self.assertEqual(hd.pick_restores([late, early], ["x"])["x"]["id"], "b")
 
 
+class PostgresDump(unittest.TestCase):
+    def test_which_images_are_postgres(self):
+        for image in ("postgres:17", "docker.io/library/postgres:17-alpine", "postgres:17@sha256:" + "a" * 64):
+            with self.subTest(image=image):
+                self.assertTrue(hd.is_postgres(image))
+        for image in ("postgres@sha256:" + "a" * 64, "ghcr.io/x/postgres-exporter:1", "redis:8", "localhost:5000/x:1"):
+            with self.subTest(image=image):
+                self.assertFalse(hd.is_postgres(image))
+
+    def test_studentbase(self):
+        manifest = hd.parse_manifest(fixture("studentbase"), "studentbase", SPECS["studentbase"])
+        self.assertEqual(hd.postgres_services(manifest), ["postgres"])
+        self.assertEqual(hd.pg_dump_dir({"srv": "/srv"}, "studentbase", "postgres"),
+                         "/srv/platform/backup/pg-dumps/studentbase-postgres-1")
+
+    def test_only_the_bootstrap_role_is_dropped(self):
+        dump = [b"CREATE ROLE other;\n", b"CREATE ROLE prisma;\n", b"ALTER ROLE prisma WITH SUPERUSER;\n",
+                b"CREATE ROLE prisma;\n"]
+        self.assertEqual(list(hd.without_bootstrap_role(dump, "prisma")),
+                         [b"CREATE ROLE other;\n", b"ALTER ROLE prisma WITH SUPERUSER;\n", b"CREATE ROLE prisma;\n"])
+
+    def test_quoted_role(self):
+        dump = [b'CREATE ROLE "App";\n', b"CREATE ROLE app;\n"]
+        self.assertEqual(list(hd.without_bootstrap_role(dump, "App")), [b"CREATE ROLE app;\n"])
+
+
 class Retire(unittest.TestCase):
     cfg = {"apps": {"life": {}}, "srv": "/nonexistent", "docker": "docker", "dockerConfig": "/x"}
 

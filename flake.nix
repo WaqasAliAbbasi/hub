@@ -1,5 +1,5 @@
 {
-  description = "hub: the one box that hosts everything (see docs/nixos-migration.md)";
+  description = "hub: the one box that hosts everything (see docs/design.md)";
 
   inputs = {
     # Stable channel. Moving to the next one is the twice-yearly release upgrade: a

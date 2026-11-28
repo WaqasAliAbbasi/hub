@@ -1,4 +1,4 @@
-"""hub-deploy: the deploy door (docs/nixos-migration.md, "The deploy door").
+"""hub-deploy: the deploy door (docs/design.md, "The deploy door").
 
 An app's CI logs in as that app's user, whose forced command is
 `sudo hub-deploy <app>`; sudo allows that one argument and nothing else. stdin is
@@ -761,9 +761,128 @@ def pick_restores(snapshots, apps, srv="/srv"):
     return picks
 
 
+# Where stacks/backup/run.sh leaves each running Postgres's pg_dumpall, by
+# container name (compose's <app>-<service>-1), before every snapshot.
+PG_DUMPS = "platform/backup/pg-dumps"
+
+
+def is_postgres(image):
+    """The images run.sh dumps: postgres:<tag> or <registry>/.../postgres:<tag>."""
+    name = image.partition("@")[0]
+    return name.rfind(":") > name.rfind("/") and name[:name.rfind(":")].rsplit("/", 1)[-1] == "postgres"
+
+
+def postgres_services(manifest):
+    return sorted(name for name, svc in manifest.items() if is_postgres(svc["image"]))
+
+
+def pg_dump_dir(cfg, app, service):
+    return os.path.join(cfg["srv"], PG_DUMPS, f"{app}-{service}-1")
+
+
+def _role_line(user):
+    """How pg_dumpall writes the CREATE ROLE for `user`: quoted unless it's a
+    plain lowercase identifier."""
+    ident = user if re.fullmatch(r"[a-z_][a-z0-9_$]*", user) else '"' + user.replace('"', '""') + '"'
+    return f"CREATE ROLE {ident};\n".encode()
+
+
+def without_bootstrap_role(lines, user):
+    """The dump, minus the one statement a freshly initialised cluster can't take:
+    creating the superuser initdb already made. Its ALTER ROLE (attributes and
+    password) stays, so the role ends up as it was."""
+    skip = _role_line(user)
+    for line in lines:
+        if line == skip:
+            skip = None
+            continue
+        yield line
+
+
+def load_pg_dump(cfg, app, service, svc, dump, env):
+    """Initialise an empty cluster in the service's data directories and load the
+    dump into it, in a throwaway container with no network. Raises on any error."""
+    docker = cfg["docker"]
+    data = os.path.join(cfg["srv"], app, "data")
+    pg_env = dict(svc.get("environment", {}))
+    user = pg_env.get("POSTGRES_USER", "postgres")
+    # Only the default databases: the dump creates the rest itself.
+    pg_env["POSTGRES_DB"] = "postgres"
+    pg_env.setdefault("POSTGRES_PASSWORD", os.urandom(16).hex())  # the dump's ALTER ROLE replaces it
+    name = f"hub-restore-{app}-{service}"
+    cmd = [docker, "run", "-d", "--rm", "--name", name, "--network", "none"]
+    for key, value in pg_env.items():
+        cmd += ["-e", f"{key}={value}"]
+    for target, rel in svc["data"].items():
+        cmd += ["--mount", f"type=bind,source={os.path.normpath(os.path.join(data, rel))},target={target}"]
+    subprocess.run([*cmd, svc["image"]], env=env, check=True, stdout=subprocess.DEVNULL)
+    try:
+        # Over TCP: the entrypoint's initdb server listens only on the socket, so
+        # this answers once the real server is up, not during initialisation.
+        deadline = time.monotonic() + 300
+        while subprocess.run([docker, "exec", name, "pg_isready", "-q", "-h", "127.0.0.1", "-U", user],
+                             env=env).returncode != 0:
+            if time.monotonic() > deadline:
+                raise RuntimeError(f"{name} didn't become ready")
+            time.sleep(1)
+        psql = subprocess.Popen([docker, "exec", "-i", name, "psql", "-X", "-q", "-v", "ON_ERROR_STOP=1",
+                                 "-U", user, "-d", "postgres"], env=env, stdin=subprocess.PIPE,
+                                stdout=subprocess.DEVNULL)  # the dump's SELECTs print rows; errors are on stderr
+        with open(dump, "rb") as f:
+            try:
+                psql.stdin.writelines(without_bootstrap_role(f, user))
+            except BrokenPipeError:
+                pass  # psql stopped on an error; its exit code says so
+        psql.stdin.close()
+        if psql.wait() != 0:
+            raise RuntimeError(f"psql exited {psql.returncode} loading {dump}")
+        # A clean shutdown, so the deploy starts on a checkpointed cluster.
+        subprocess.run([docker, "stop", "-t", "120", name], env=env, check=True, stdout=subprocess.DEVNULL)
+    except BaseException:
+        subprocess.run([docker, "rm", "-f", name], env=env, capture_output=True)
+        raise
+
+
+def restore_postgres(cfg, app, manifest, env):
+    """Rebuild each Postgres from its pg_dumpall, not the data directory restic
+    copied while it ran. The live copy is kept until the load succeeds, and put
+    back if it doesn't."""
+    data = os.path.join(cfg["srv"], app, "data")
+    for service in postgres_services(manifest):
+        svc = manifest[service]
+        dump = os.path.join(pg_dump_dir(cfg, app, service), "dump.sql")
+        dirs = sorted({os.path.normpath(os.path.join(data, rel)) for rel in svc["data"].values()})
+        if not dirs:
+            continue
+        if not os.path.isfile(dump):
+            log(f"{app}/{service}: no pg_dumpall in the snapshot; keeping the copied data directory")
+            continue
+        aside = [d + ".live-copy" for d in dirs]
+        for d, a in zip(dirs, aside):
+            if os.path.lexists(a):
+                raise Refused(f"{a} already exists")
+            if os.path.lexists(d):
+                os.rename(d, a)
+            os.makedirs(d)
+        try:
+            log(f"{app}/{service}: loading {dump}")
+            load_pg_dump(cfg, app, service, svc, dump, env)
+        except (subprocess.CalledProcessError, RuntimeError, OSError) as e:
+            log(f"{app}/{service}: loading the dump failed ({e}); keeping the copied data directory")
+            for d, a in zip(dirs, aside):
+                shutil.rmtree(d, ignore_errors=True)
+                if os.path.lexists(a):
+                    os.rename(a, d)
+            continue
+        for a in aside:
+            shutil.rmtree(a, ignore_errors=True)
+        log(f"{app}/{service}: restored from its dump")
+
+
 def restore(cfg):
     """A fresh box's first boot: bring back every registered app's data and
-    .release from restic. Refuses to restore over data that is already there."""
+    .release from restic, and its Postgres from the dump in the same snapshot.
+    Refuses to restore over data that is already there."""
     marker = os.path.join(cfg["srv"], ".restored")
     if os.path.exists(marker):
         log("already restored")
@@ -789,6 +908,17 @@ def restore(cfg):
                     for arg in ("--include", os.path.join(cfg["srv"], app, path))]
         # As root, restic restores numeric owners: container data keeps its uid.
         subprocess.run([restic, "restore", snap["id"], "--target", "/", *includes], env=env, check=True)
+        manifest_path = os.path.join(cfg["srv"], app, ".release", "hub.yml")
+        if not os.path.isfile(manifest_path):
+            continue  # no kept release from the current door, so nothing says which service is Postgres
+        with open(manifest_path) as f:
+            manifest = parse_manifest(f.read(), app, cfg["apps"][app])
+        dumps = [pg_dump_dir(cfg, app, s) for s in postgres_services(manifest)]
+        if dumps:
+            # Its dumps from the same snapshot, so they match the data restored above.
+            includes = [arg for d in dumps for arg in ("--include", d)]
+            subprocess.run([restic, "restore", snap["id"], "--target", "/", *includes], env=env, check=True)
+            restore_postgres(cfg, app, manifest, {"PATH": "/var/empty", "HOME": "/root"})
     for app in sorted(set(cfg["apps"]) - set(picks)):
         log(f"no snapshot holds {app}'s data; it starts empty")
     with open(marker, "w") as f:

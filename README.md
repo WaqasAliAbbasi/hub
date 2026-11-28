@@ -2,7 +2,7 @@
 
 One small server hosting all my side projects, on NixOS. The OS is declared in this
 repo and the box applies it by itself; each app lives in its own repo and deploys
-through a locked door. Adding a project is an entry here and a compose file there —
+through a locked door. Adding a project is an entry here and a `hub.yml` there —
 no DNS change, no certificate step, and no stored SSH key in CI.
 
 ## How it works
@@ -41,9 +41,9 @@ owns its app.** Shipping an app never means running Terraform or editing this re
 | `projects/freshrss/` | One off-the-shelf image deployed from here (no repo of its own) | Rarely |
 | Each app's own repo | That app's `hub.yml`, its deploy workflow, its (encrypted) secrets | Constantly |
 
-`docs/nixos-migration.md` is the design record and the log of how the box got here.
+`docs/design.md` is how it's put together and why, plus upkeep and open issues.
 `docs/new-project.md` is how to add an app; `docs/disaster-recovery.md` is how to
-rebuild one.
+rebuild the box.
 
 ## Deploying
 
@@ -185,7 +185,8 @@ Neither backups nor the restore marker exists on a box that hasn't been restored
 so an empty fresh box never becomes the newest snapshot.
 
 A fresh box restores itself in order: platform stacks start, `hub-restore` restores each
-app's data and `.release` from the newest snapshot that has it, then `hub-redeploy`
+app's data and `.release` from the newest snapshot that has it (each Postgres from its
+`pg_dumpall` in that snapshot), then `hub-redeploy`
 deploys every kept release through the door, policy check included. No clicks. Manual
 restore is in `docs/disaster-recovery.md`.
 
@@ -229,5 +230,5 @@ purpose.
 ## Adding a project
 
 See `docs/new-project.md`. In short: register it in `hosts/hub/apps.nix`, give it a
-compose file that the door's policy allows, and have its workflow call
+`hub.yml`, and have its workflow call
 `WaqasAliAbbasi/hub/.github/workflows/deploy.yml@main` with `id-token: write`.
