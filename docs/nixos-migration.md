@@ -82,8 +82,12 @@ and routes to its own hostnames: docs/new-project.md has the whole list), and th
 door writes the compose file and the routes itself:
 
 - every service gets `no-new-privileges` and the app's own network; only a routed
-  service joins `edge`, under the alias `<app>--<service>`. Names can't contain `--`,
-  so no app can take another's alias or router names;
+  service joins `edge-<app>`, a network it shares with Traefik alone, under the alias
+  `<app>--<service>`. Names can't contain `--`, so no app can take another's alias or
+  router names. (It was one `edge` for every app until 2026-11-28: there, an app's
+  service named `postgres` answered another app's lookups of its own `postgres`);
+- images from ghcr.io, which the box holds a token for, only from the app's own
+  repositories (apps.nix `images`), and every image with a tag or digest;
 - bind mounts only under `./data`, never nested (counting the running release's) or
   through a symlink: the one check that stays, because it's about the disk, not the file;
 - no ports, capabilities, devices, host namespaces, labels, builds, `env_file`,

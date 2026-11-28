@@ -8,7 +8,7 @@ services:
     environment:
       # Filtered API via the platform stack's socket proxy — an internet-facing
       # service behind one basic-auth prompt shouldn't hold the raw socket. The
-      # network-qualified name cannot be claimed by an app on `edge`.
+      # network-qualified name cannot be claimed by an app.
       - DOCKER_HOST=tcp://socket-proxy.socket-proxy:2375
     labels:
       - traefik.enable=true
@@ -16,15 +16,18 @@ services:
       - traefik.http.routers.dozzle.tls.certresolver=le
       - traefik.http.routers.dozzle.middlewares=admin-auth@file
       - traefik.http.services.dozzle.loadbalancer.server.port=8080
+    # Dozzle has no login of its own; the basic auth is Traefik's. So it sits on
+    # `admin`, which only Traefik shares (--internal), never where an app could reach
+    # it directly and read every container's logs and environment.
     networks:
-      - edge
+      - admin
       - socket-proxy
     mem_limit: 64m
     security_opt:
       - no-new-privileges:true
 
 networks:
-  edge:
+  admin:
     external: true
   socket-proxy:
     external: true

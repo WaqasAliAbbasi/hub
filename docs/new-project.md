@@ -16,6 +16,7 @@ myproject = {
   repoId = 123456789;                       # gh api repos/WaqasAliAbbasi/myproject --jq .id
   uid = 2105;                               # pinned; unused; never 33 or 999
   hosts = [ "myproject.waqasali.dev" ];     # every Host() its routers may answer for
+  # images = [ "ghcr.io/waqasaliabbasi/myproject" ];  # the default
   # preDeploy = "migrate";                  # optional, see step 5
 };
 ```
@@ -26,6 +27,11 @@ myproject = {
   `configuration.nix` keeps 33 (FreshRSS data) and 999 (Postgres data) free.
 - `hosts` is an allowlist. A route in this app's `hub.yml` may only name these
   hostnames, so one app can't claim another's.
+- `images` is an allowlist too, for ghcr.io only: the box's GHCR token can read every
+  private package, so an app may run only its own. It defaults to
+  `ghcr.io/waqasaliabbasi/<app>`; an app with a second package lists both. Images from
+  other registries are pulled anonymously and aren't limited. Every image needs a tag
+  or a digest.
 
 The app's repo needs a GitHub **environment named `production`**, with a deployment
 branch policy that allows only `main`. The reusable workflow runs its job in that
@@ -87,8 +93,9 @@ A route's `hosts` must be in the app's `apps.nix` `hosts`. `path` is a plain pre
 What the door sets, whatever the app says:
 
 - every service is on the app's own network, and only a service with `routes` also
-  joins `edge`, under the name `<app>--<service>` that Traefik routes to: a database
-  without routes is unreachable from Traefik and other projects;
+  joins `edge-<app>`, a network only Traefik shares, under the name `<app>--<service>`
+  that Traefik routes to: a database without routes is unreachable from Traefik, and
+  nothing of the app is reachable from other projects;
 - `no-new-privileges` on every service; no published ports, capabilities, devices,
   host namespaces, labels, or builds;
 - bind mounts only under `./data`, never nested (counting the running release's
@@ -106,10 +113,11 @@ reads it.
 ### Networks and isolation
 
 Every app's services share a network of their own, and routed services also sit on
-`edge`. A whole project that must not see its neighbours on `edge` (an agent with a
-shell, user-submitted code) is **not supported through the door yet**: it would need a
-hub change (a network of its own with Traefik attached). Until that exists, don't
-register an untrusted workload.
+`edge-<app>`, which hub creates for each app in `apps.nix` and attaches Traefik to. No
+two apps share a network, so a project can't reach its neighbours' containers or take
+over their service names. It still shares the box: the kernel, the Docker daemon, CPU
+and memory. So an untrusted workload (an agent with a shell, user-submitted code) still
+wants more thought than registering it.
 
 ### Writing to ./data
 

@@ -60,6 +60,7 @@ let
       apps = lib.mapAttrs (name: app: {
         user = name;
         inherit (app) hosts;
+        images = app.images or [ "ghcr.io/waqasaliabbasi/${name}" ];
         preDeploy = app.preDeploy or null;
       }) apps;
       docker = lib.getExe docker;
@@ -130,6 +131,16 @@ in
     }
   ];
   environment.systemPackages = [ hubDeploy ];
+
+  # Each app's edge network (hub_deploy.py, edge_network): its routed services and
+  # Traefik, which joins every one (stacks.nix), and nothing else. --internal, so it
+  # is no way out; the app's own network is. An app's network outlives its removal
+  # from apps.nix, which is harmless: nothing joins it.
+  systemd.services.docker-networks.script = lib.mkAfter (
+    lib.concatMapStrings (name: ''
+      docker network inspect edge-${name} >/dev/null 2>&1 || docker network create --internal edge-${name}
+    '') (lib.attrNames apps)
+  );
 
   # One login per app. Not in `docker`, no password, no keys of its own: the only way
   # in is a key opkssh verifies, and the only thing it can run is its forced command.
@@ -215,7 +226,8 @@ in
   # Pulls of the apps' private images (ghcr.io/waqasaliabbasi/*). A classic token
   # with only `read:packages`, since GHCR doesn't take fine-grained ones. It lives
   # on the box rather than arriving with each deploy, so a rebuilt box can redeploy
-  # every app by itself.
+  # every app by itself. It can read every app's package, so hub-deploy lets each app
+  # name only its own (apps.nix `images`).
   sops.secrets.ghcr_token.restartUnits = [ "ghcr-auth.service" ];
 
   # Writes the Docker credentials hub-deploy uses (its DOCKER_CONFIG) straight from

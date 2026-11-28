@@ -3,8 +3,8 @@ name: studentbase
 # StudentBase's hub.yml: what hub-deploy turns into the compose file and the
 # Traefik routes it runs (hub's docs/new-project.md). Every service gets
 # no-new-privileges and the app's own network; only a service with `routes`
-# joins `edge`, so Postgres and Redis stay unreachable from Traefik or any
-# other project on the box.
+# joins `edge-studentbase` (shared with Traefik alone), so Postgres and Redis
+# stay unreachable from Traefik or any other project on the box.
 
 services:
   web:

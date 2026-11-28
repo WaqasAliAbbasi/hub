@@ -7,8 +7,15 @@
 #   repoId     its numeric id (`gh api repos/<repo> --jq .id`): GitHub's OIDC `sub` carries it
 #   uid        the login's uid; pinned, and never reused for another app
 #   hosts      the hostnames its Traefik routers may answer for
+#   images     the ghcr.io repositories its services may run (default: just
+#              ghcr.io/waqasaliabbasi/<name>). The box's GHCR token reads every private
+#              package, so this keeps an app to its own; other registries are pulled
+#              anonymously and aren't limited
 #   preDeploy  a compose service run to completion before `up -d` (a migration),
 #              while the current release serves; it must be behind a profile
+#
+# Each app also gets `edge-<name>`, a network only its routed services and Traefik
+# join (door/default.nix, stacks.nix).
 {
   studentbase = {
     repo = "WaqasAliAbbasi/StudentBase";
