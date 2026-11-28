@@ -74,6 +74,7 @@ That's the whole list: any other key is refused, and so are YAML anchors and dup
 |---|---|
 | `image` | required |
 | `mem_limit` | required, e.g. `512m`: one box, and no runaway container should OOM its neighbours |
+| `pids_limit` | the most processes and threads the service may run; 512 by default, up to 8192 |
 | `command`, `entrypoint` | a string or a list of strings |
 | `environment` | a mapping. Quote `yes`/`no`/`true`: YAML reads them as booleans |
 | `secrets: true` | the service gets the app's decrypted `secrets.enc.env` (step 4) |
@@ -194,6 +195,13 @@ Then create or re-key it:
 ```sh
 sops secrets.enc.env        # or: sops updatekeys secrets.enc.env
 ```
+
+It must hold `HUB_APP=<app>` (the app's name in `apps.nix`), encrypted like any other
+value; the door refuses a file without it, or one naming another app. Every app's
+secrets decrypt with the same hub key, so this is what stops one app's CI from sending
+another app's `secrets.enc.env` and having the box decrypt it into its own containers.
+sops's MAC covers the value, so it can't be changed without the file failing to decrypt.
+The containers see it as one more variable.
 
 The workflow sends `secrets.enc.env` as is (the default `secrets-path`); the box
 decrypts it with the hub key to `/srv/<app>/secrets.env` at 0600 before `up -d`, and

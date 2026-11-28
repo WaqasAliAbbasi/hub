@@ -122,12 +122,22 @@ in
 
   # hub-deploy builds network aliases and Traefik router names as
   # `<app>--<service>`, which only stay unique while no name holds a `--`.
+  #
+  # An app's name is its compose project. `platform` (stacks/traefik) and `dozzle` are
+  # the platform's: Traefik's Docker provider routes by labels only for those projects
+  # (traefik.yml, constraints), so an app named after one would have its image's labels
+  # become routes, and its volumes would be the platform's (`platform_acme` holds the
+  # certificates' keys).
   assertions = [
     {
       assertion = lib.all (name: builtins.match "[a-z0-9]+(-[a-z0-9]+)*" name != null) (
         lib.attrNames apps
       );
       message = "apps.nix: app names are lowercase letters and digits, joined by single dashes";
+    }
+    {
+      assertion = !lib.any (name: lib.elem name [ "platform" "dozzle" ]) (lib.attrNames apps);
+      message = "apps.nix: `platform` and `dozzle` are the platform stacks' compose projects, not app names";
     }
   ];
   environment.systemPackages = [ hubDeploy ];

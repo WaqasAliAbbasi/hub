@@ -8,7 +8,8 @@ has secrets, `secrets.enc.env`, still encrypted. As root, this:
   1. takes a per-app lock;
   2. reads hub.yml, refusing anything it doesn't describe (it fails closed: the
      running release keeps serving);
-  3. decrypts the secrets with the hub key;
+  3. decrypts the secrets with the hub key, refusing them unless they name this
+     app (HUB_APP);
   4. writes the compose file itself, pulls, runs the app's pre-deploy service (a
      migration) while the old release serves, then `up -d`;
   5. writes the app's Traefik routes;
@@ -50,6 +51,13 @@ BUNDLE_FILES = {"hub.yml", "secrets.enc.env"}
 # behind, so `up -d` never starts it.
 PRE_DEPLOY_PROFILE = "pre-deploy"
 SECRETS_FILE = "secrets.env"
+# The key in every app's secrets.enc.env naming the app it belongs to. Every app's
+# secrets are encrypted to the same hub key, so without it any app's door would
+# decrypt any other app's file sent in its bundle (check_secrets_app).
+SECRETS_APP_KEY = "HUB_APP"
+# Each service's process cap unless hub.yml sets `pids_limit`: one box, and a fork
+# bomb in one container mustn't exhaust the pids every other app needs.
+DEFAULT_PIDS_LIMIT = 512
 
 
 class Refused(Exception):
@@ -239,8 +247,8 @@ def _healthcheck(where, node):
 
 SERVICE_FIELDS = (
     "command", "entrypoint", "environment", "secrets", "depends_on", "healthcheck", "user",
-    "working_dir", "restart", "cpus", "init", "read_only", "stop_grace_period", "stop_signal",
-    "data", "volumes", "tmpfs", "routes",
+    "working_dir", "restart", "cpus", "pids_limit", "init", "read_only", "stop_grace_period",
+    "stop_signal", "data", "volumes", "tmpfs", "routes",
 )
 
 
@@ -251,6 +259,7 @@ def _service(where, node, spec):
     svc = {
         "image": _image(f"{where}.image", node["image"], spec.get("images", [])),
         "mem_limit": _str(f"{where}.mem_limit", node["mem_limit"], MEMORY),
+        "pids_limit": _int(f"{where}.pids_limit", node.get("pids_limit", DEFAULT_PIDS_LIMIT), 1, 8192),
         "restart": _str(f"{where}.restart", node.get("restart", "always")),
         "secrets": _bool(f"{where}.secrets", node.get("secrets", False)),
         "routes": [],
@@ -419,6 +428,7 @@ def render_compose(manifest, app, spec, app_dir):
             routed = True
             out["networks"]["edge"] = {"aliases": [edge_alias(app, name)]}
         out["mem_limit"] = svc["mem_limit"]
+        out["pids_limit"] = svc["pids_limit"]
         out["security_opt"] = ["no-new-privileges:true"]
         services[name] = out
     compose = {"name": app, "services": services}
@@ -452,6 +462,27 @@ def render_routes(manifest, app):
     if not routers:
         return None
     return {"http": {"routers": routers, "services": backends}}
+
+
+def check_secrets_app(app, ciphertext, plaintext):
+    """The secrets were written for this app: they hold HUB_APP=<app>, encrypted.
+    Every app's secrets.enc.env decrypts with the one hub key, so without this an
+    app's CI could send another app's file (from its repo, or a kept release) and
+    have its own containers handed the plaintext. sops's MAC covers every encrypted
+    value and their order, so the value can't be swapped, dropped or forged without
+    the file failing to decrypt; the ciphertext check keeps it encrypted, and so
+    under that MAC, whatever sops's metadata says."""
+    def values(text):
+        return [line.split("=", 1)[1] for line in text.splitlines()
+                if line.startswith(SECRETS_APP_KEY + "=")]
+    fix = f"add {SECRETS_APP_KEY}={app} to it (sops secrets.enc.env)"
+    sealed, found = values(ciphertext), values(plaintext)
+    if not found:
+        raise Refused(f"secrets.enc.env has no {SECRETS_APP_KEY}: {fix}")
+    if len(sealed) != 1 or len(found) != 1 or not sealed[0].startswith("ENC["):
+        raise Refused(f"secrets.enc.env must hold {SECRETS_APP_KEY} once, encrypted: {fix}")
+    if found[0] != app:
+        raise Refused(f"secrets.enc.env belongs to {found[0]} ({SECRETS_APP_KEY}={found[0]}), not {app}")
 
 
 def check_binds(binds, data_dir, mounted_now):
@@ -604,7 +635,10 @@ class Deploy:
         binds = bind_sources(manifest, self.data)
         self.prepare_dirs()
         check_binds(binds, self.data, self.mounted_now())
-        secrets = self.decrypt(files["secrets.enc.env"]) if "secrets.enc.env" in files else None
+        secrets = None
+        if "secrets.enc.env" in files:
+            secrets = self.decrypt(files["secrets.enc.env"])
+            check_secrets_app(self.app, files["secrets.enc.env"], secrets)
         log("policy check passed")
 
         self.install("compose.yml", yaml.safe_dump(compose, sort_keys=False), 0o644)

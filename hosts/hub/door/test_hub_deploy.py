@@ -8,6 +8,7 @@ accepts and reads as intended. Every refusal is one mutation of them that must f
 
 import json
 import os
+import re
 import subprocess
 import tempfile
 import unittest
@@ -86,6 +87,7 @@ class RealApps(unittest.TestCase):
                 manifest, config = render(app)
                 for name, svc in config["services"].items():
                     self.assertEqual(svc["security_opt"], ["no-new-privileges:true"])
+                    self.assertEqual(svc["pids_limit"], hd.DEFAULT_PIDS_LIMIT)
                     self.assertNotIn("labels", svc)
                     self.assertNotIn("ports", svc)
                     self.assertEqual(set(svc["networks"]) - {"default", "edge"}, set())
@@ -256,6 +258,13 @@ class Refusals(unittest.TestCase):
     def test_mem_limit_required(self):
         self.refused(mutate(lambda d: web(d).pop("mem_limit")), "`mem_limit` is required")
 
+    def test_pids_limit(self):
+        for value in (0, -1, 8193, "512", True, None):
+            with self.subTest(value=value):
+                self.refused(mutate(lambda d: web(d).update(pids_limit=value)), "pids_limit")
+        _, config = render("life", mutate(lambda d: web(d).update(pids_limit=2048)))
+        self.assertEqual(config["services"]["web"]["pids_limit"], 2048)
+
     def test_env(self):
         self.refused(mutate(lambda d: web(d)["environment"].__setitem__("A-B", "x")), "environment")
         self.refused(mutate(lambda d: web(d)["environment"].__setitem__("FLAG", True)), "quote it")
@@ -305,6 +314,11 @@ class Binds(unittest.TestCase):
                 hd.check_binds([os.path.join(data, "x")], data, [data])
 
 
+def sealed(app):
+    """An app's secrets.enc.env as FakeDeploy.decrypt reads it."""
+    return f"HUB_APP=ENC[{app}]\nSECRET=ENC[1]\nsops_mac=ENC[x]\n"
+
+
 class FakeDeploy(hd.Deploy):
     """The deploy with docker and sops replaced: records compose commands."""
 
@@ -319,7 +333,8 @@ class FakeDeploy(hd.Deploy):
         return ""
 
     def decrypt(self, ciphertext):
-        return "SECRET=1\n"
+        """sops, roughly: each `ENC[x]` value decrypts to x."""
+        return re.sub(r"ENC\[(.*)\]", r"\1", ciphertext)
 
     def mounted_now(self):
         return []
@@ -336,7 +351,7 @@ class DeployFlow(unittest.TestCase):
                     "dataGid": os.getgid()}
         os.mkdir(self.cfg["srv"])
         self.dir = os.path.join(self.cfg["srv"], "studentbase")
-        self.files = {"hub.yml": fixture("studentbase"), "secrets.enc.env": "ENC"}
+        self.files = {"hub.yml": fixture("studentbase"), "secrets.enc.env": sealed("studentbase")}
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -354,7 +369,7 @@ class DeployFlow(unittest.TestCase):
         self.assertIn(("run", "--rm", "-T", "migrate"), d.calls)
         self.assertEqual(d.calls[-1][0], "up")
         self.assertEqual(yaml.safe_load(self.read(self.dir, "compose.yml"))["name"], "studentbase")
-        self.assertEqual(self.read(self.dir, "secrets.env"), "SECRET=1\n")
+        self.assertEqual(self.read(self.dir, "secrets.env"), "HUB_APP=studentbase\nSECRET=1\nsops_mac=x\n")
         self.assertEqual(os.stat(os.path.join(self.dir, "secrets.env")).st_mode & 0o777, 0o600)
         self.assertEqual(sorted(os.listdir(self.dir)), [".release", "compose.yml", "data", "secrets.env"])
         self.assertEqual(sorted(os.listdir(os.path.join(self.dir, ".release"))),
@@ -382,8 +397,24 @@ class DeployFlow(unittest.TestCase):
         with open(os.path.join(self.routes, "app-life.yml"), "w") as f:
             f.write("old\n")
         text = mutate(lambda d: web(d).pop("routes"))
-        FakeDeploy(self.cfg, "life").deploy({"hub.yml": text, "secrets.enc.env": "ENC"})
+        FakeDeploy(self.cfg, "life").deploy({"hub.yml": text, "secrets.enc.env": sealed("life")})
         self.assertEqual(os.listdir(self.routes), [])
+
+    def test_another_apps_secrets(self):
+        # Every app's secrets decrypt with the hub key: the door must not hand
+        # studentbase's to life's containers because life's CI sent them.
+        for secrets, error in (
+            (sealed("life"), "belongs to life .*not studentbase"),
+            ("SECRET=ENC[1]\n", "has no HUB_APP"),
+            ("HUB_APP=studentbase\nSECRET=ENC[1]\n", "once, encrypted"),
+            (sealed("life") + "HUB_APP=ENC[studentbase]\n", "once, encrypted"),
+        ):
+            with self.subTest(secrets=secrets):
+                with self.assertRaisesRegex(Refused, error):
+                    FakeDeploy(self.cfg, "studentbase").deploy({**self.files, "secrets.enc.env": secrets})
+                # Refused before anything was written.
+                self.assertFalse(os.path.exists(os.path.join(self.dir, "secrets.env")))
+                self.assertEqual(os.listdir(self.routes), [])
 
 
 class Bundle(unittest.TestCase):
