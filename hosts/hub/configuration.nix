@@ -17,11 +17,10 @@ let
   # outlives any one server. null means IPv4 only.
   ipv6Address = "2a01:4f8:c015:1d73::1/64"; # the Primary IP hub-v6 (terraform/hub-next.tf)
 
-  # Off until cutover (docs/nixos-migration.md, Phase 5). The old box backs up into
-  # the same restic repository under the same name, and its recovery steps restore
-  # the newest snapshot: a rehearsal box writing there would put rehearsal data in
-  # line to be restored over production. The first-boot restore only reads.
-  backups = false;
+  # Hourly backups and daily retention (see backupUnit below). Turned on at cutover,
+  # 2026-11-28; while the old box was still the live one, a rehearsal box writing into
+  # the same repository would have put rehearsal data in line to be restored.
+  backups = true;
 
   # Targeted prunes, not `docker system prune`: that also removes unused networks, and
   # `edge` is `external` in every stack, so losing it while a stack is down strands it.

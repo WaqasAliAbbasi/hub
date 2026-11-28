@@ -8,7 +8,7 @@ resource "digitalocean_record" "wildcard" {
   domain = data.digitalocean_domain.main.id
   type   = "A"
   name   = "*"
-  value  = hcloud_server.hub.ipv4_address
+  value  = local.hub_ipv4
   ttl    = 300
 }
 
@@ -16,7 +16,25 @@ resource "digitalocean_record" "wildcard_v6" {
   domain = data.digitalocean_domain.main.id
   type   = "AAAA"
   name   = "*"
-  value  = hcloud_server.hub.ipv6_address
+  value  = local.hub_ipv6
+  ttl    = 300
+}
+
+# Where deploys reach the box (.github/workflows/deploy.yml). Named, so it outlasts
+# any change to the wildcard.
+resource "digitalocean_record" "ssh" {
+  domain = data.digitalocean_domain.main.id
+  type   = "A"
+  name   = "ssh"
+  value  = local.hub_ipv4
+  ttl    = 300
+}
+
+resource "digitalocean_record" "ssh_v6" {
+  domain = data.digitalocean_domain.main.id
+  type   = "AAAA"
+  name   = "ssh"
+  value  = local.hub_ipv6
   ttl    = 300
 }
 

@@ -16,6 +16,11 @@ jobs:
       compose-path: projects/freshrss/compose.yml
       host: read.waqasali.dev
       build: false
-    secrets:
-      SSH_HOST: ${{ secrets.HUB_SSH_HOST }}
-      SSH_KEY: ${{ secrets.HUB_SSH_KEY }}
+      # No /health in an upstream image: only the status of the login page is checked.
+      health-path: /
+    # What deploy.yml's job asks for, which a caller has to grant even when nothing
+    # is built (it can't be granted less than it requests).
+    permissions:
+      contents: read
+      packages: write
+      id-token: write

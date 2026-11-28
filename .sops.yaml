@@ -4,13 +4,11 @@
 #
 # First match wins, so the narrow project rule must stay above the catch-all.
 creation_rules:
-  # Project secrets: yours, CI's (so .github/workflows/deploy.yml can decrypt
-  # them onto the old box), and the hub key's (hosts/hub/keys/hub.age.pub,
-  # which decrypts them on the NixOS box at deploy). CI's goes at cutover.
+  # Project secrets: yours, and the hub key's (hosts/hub/keys/hub.age.pub),
+  # which decrypts them on the box at deploy. CI never decrypts anything.
   - path_regex: ^projects/.*\.enc(\.env)?$
     age: >-
       age1ewmzgvcp5urdm29a6a967yta90e9dya00gt49gry57gg9h8huvcqlswzft,
-      age1l8nfu8a7x9xefac06h85f780su090jv9caf2z6cvujlw7v2wqdss2h59z5,
       age1s7dndqshekze2e56wuvvy5a8ddan3gav0quzujy72wgg07xanp4s5q7z0w
   # Secrets the NixOS box decrypts itself with sops-nix: yours and the box's.
   # The hub key, Traefik's admin users, the backup credentials. The second

@@ -42,11 +42,3 @@ provider "digitalocean" {
   spaces_access_id  = var.spaces_access_id
   spaces_secret_key = var.spaces_secret_key
 }
-
-locals {
-  # The old box's key, pinned: it is rendered into that server's user_data, so any
-  # other value means "replace the server". It used to be read from
-  # ~/.ssh/id_rsa.pub on a retired machine; the private half is gone, and the box no
-  # longer trusts it. Goes with that server.
-  ssh_public_key = var.ssh_public_key != "" ? var.ssh_public_key : file("${path.module}/keys/hub-admin-omarchy.pub")
-}
