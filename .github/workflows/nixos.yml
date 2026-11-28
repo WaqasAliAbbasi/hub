@@ -10,6 +10,7 @@ on:
       - hosts/**
       - stacks/** # compose files, run.sh and the secrets sops-nix reads are all in the build
       - .github/workflows/nixos.yml
+      - .github/nix-built-cache.py
   push:
     branches: [main]
     paths:
@@ -18,6 +19,7 @@ on:
       - hosts/**
       - stacks/** # compose files, run.sh and the secrets sops-nix reads are all in the build
       - .github/workflows/nixos.yml
+      - .github/nix-built-cache.py
 
 permissions:
   contents: read
@@ -28,5 +30,45 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: cachix/install-nix-action@v31
+
+      # What only CI builds (opkssh, comin, sops-install-secrets: minutes of Go) is
+      # kept from run to run; everything else still comes from cache.nixos.org. See
+      # .github/nix-built-cache.py. A new key every run, and the newest one restored.
+      - name: Restore what earlier runs built
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ runner.temp }}/nix-built
+          key: nix-built-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: nix-built-
+
+      # The cache's paths aren't signed, hence trusted=1; priority=100 puts it after
+      # cache.nixos.org, so it's only asked for what that doesn't have.
       - name: Build the system
-        run: nix build .#nixosConfigurations.hub.config.system.build.toplevel --print-build-logs
+        env:
+          CACHE: ${{ runner.temp }}/nix-built
+        run: |
+          mkdir -p "$CACHE"
+          nix build .#nixosConfigurations.hub.config.system.build.toplevel --print-build-logs \
+            --option extra-substituters "file://$CACHE?trusted=1&priority=100"
+
+      - name: Update the cache
+        id: update
+        env:
+          CACHE: ${{ runner.temp }}/nix-built
+        run: |
+          set -euo pipefail
+          before=$(cd "$CACHE" && ls | sort | sha256sum)
+          nix path-info --recursive ./result > "$RUNNER_TEMP/closure"
+          mapfile -t built < <(nix path-info --recursive --sigs ./result | awk '!/cache\.nixos\.org-1:/ {print $1}')
+          nix copy --to "file://$CACHE?compression=none" "${built[@]}"
+          python3 .github/nix-built-cache.py prune "$CACHE" "$RUNNER_TEMP/closure"
+          du -sh "$CACHE"
+          after=$(cd "$CACHE" && ls | sort | sha256sum)
+          [ "$before" = "$after" ] || echo "changed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Save the cache
+        if: steps.update.outputs.changed == 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ runner.temp }}/nix-built
+          key: nix-built-${{ github.run_id }}-${{ github.run_attempt }}
