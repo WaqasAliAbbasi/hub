@@ -1,6 +1,6 @@
 # The platform stacks: each stacks/<name>/compose.yml, run by a `stack-<name>` unit.
-# The compose files are the same ones `make up` runs on the old box; only where their
-# secrets come from differs (/run/secrets here, files `make sync` writes there).
+# compose is the source of truth and the unit only runs `up -d`; secrets come from
+# /run/secrets (sops-nix) rather than a decrypted file in the stack directory.
 {
   config,
   lib,

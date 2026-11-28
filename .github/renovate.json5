@@ -10,7 +10,14 @@
   nix: { enabled: true },
   lockFileMaintenance: { enabled: true },
 
-  // No automerge anywhere yet: merging projects/* redeploys straight away (the
-  // deploy-*.yml workflows watch those paths). Automerging flake.lock updates comes
-  // after the cutover, once CI's build is the gate (docs/nixos-migration.md, Phase 6).
+  // Merging a flake.lock update switches the box, so let CI gate it. Renovate's own
+  // automerge (not the platform's) only merges once every status check has passed,
+  // and the `nixos` workflow's `build` runs on flake.lock PRs. No repo setting needed.
+  packageRules: [
+    {
+      matchFileNames: ["flake.lock"],
+      automerge: true,
+      platformAutomerge: false,
+    },
+  ],
 }

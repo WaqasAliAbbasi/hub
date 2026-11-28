@@ -516,7 +516,7 @@ APP_NAME = re.compile(r"[a-z0-9][a-z0-9-]*")
 
 def retire(cfg, app):
     """Stop an app and archive /srv/<app> to /srv/.retired/<app>-<timestamp>.
-    The same rules as the old retire.yml: only once it's gone from apps.nix (so
+    The same rules as the retired workflow: only once it's gone from apps.nix (so
     nothing can deploy it back), archived not deleted, decrypted secrets removed."""
     if not APP_NAME.fullmatch(app) or app == "platform":
         raise Refused(f"{app!r} is not an app name")

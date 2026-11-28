@@ -1,202 +1,186 @@
 # Hub
 
-One small server hosting all my side projects. Adding a project means writing a compose
-file with three labels — no DNS change, no certificate step, and nothing to edit here.
+One small server hosting all my side projects, on NixOS. The OS is declared in this
+repo and the box applies it by itself; each app lives in its own repo and deploys
+through a locked door. Adding a project is an entry here and a compose file there —
+no DNS change, no certificate step, and no stored SSH key in CI.
 
 ## How it works
 
 ```
-Hetzner CX32 (2 vCPU / 8 GB, fsn1)
+Hetzner cx33 (4 vCPU / 8 GB, fsn1) — Primary IPs 2.31.71.76 / 2a01:4f8:c015:1d73::1
+NixOS 26.11, declared in flake.nix + hosts/hub/, applied by comin from this repo
 │
-├── /srv/platform/         synced from stacks/ in this repo
-│   └── traefik/           :80 :443 — routes by Docker label, auto Let's Encrypt
+├── platform stacks        stacks/{traefik,dozzle}, one systemd unit each
+│     traefik              :80 :443 — routes by Docker label, auto Let's Encrypt
 │
-└── /srv/<project>/        owned by each project's own repo
+├── /srv/<app>/            owned by each app's own repo, deployed through the door
+│     compose.yml          the release it last deployed
+│     .release/            kept, still encrypted, so a fresh box can redeploy it
+│     data/                anything stateful; restic backs it up
+│
+└── restic → Spaces        hourly; a fresh box restores and redeploys itself
 ```
 
-`*.waqasali.dev` is a single wildcard DNS record pointing at the box, so any new
-subdomain works the moment a container claims it. Traefik watches the Docker socket,
+`*.waqasali.dev` is a wildcard DNS record pointing at Primary IPs that outlive the
+server, so a new subdomain works the moment a container claims it, and rebuilding the
+box never changes DNS. Traefik watches the Docker socket (through a filtered proxy),
 picks up containers labelled `traefik.enable=true`, and obtains a certificate per host
-over HTTP-01.
+over HTTP-01. The apex `waqasali.dev` stays on GitHub Pages.
 
-The apex `waqasali.dev` is untouched and stays on GitHub Pages.
+The ownership split is deliberate: **hub owns the box and the platform; each app's repo
+owns its app.** Shipping an app never means running Terraform or editing this repo.
 
 ## Layout
 
 | Path | Owns | Changes |
 |---|---|---|
-| `terraform/` | Server, firewall, wildcard DNS, `cloud-init.yml` (day-one bootstrap only) | Rarely |
-| `ops/` | Host-level changes to the *existing* box — packages, config files, systemd units | Occasionally |
-| `stacks/` | Platform services (Traefik, Dozzle, ...) | Occasionally |
-| Each app's own repo | That app's `compose.yml` and deploy workflow | Constantly |
+| `terraform/` | Server, Primary IPs, firewall, DNS, the Spaces bucket | Rarely |
+| `flake.nix`, `hosts/hub/` | The OS: users, sshd, Docker, timers, platform stacks, the deploy door, comin | Occasionally |
+| `stacks/` | Platform services (Traefik, Dozzle) as compose files, plus the backup script | Occasionally |
+| `projects/freshrss/` | One off-the-shelf image deployed from here (no repo of its own) | Rarely |
+| Each app's own repo | That app's `compose.yml`, its deploy workflow, its (encrypted) secrets | Constantly |
 
-Application workloads are deliberately **not** managed here, so shipping an app never
-means running Terraform. Deploy mechanism per app repo: build → push to **GHCR** → SSH →
-`docker compose pull && docker compose up -d`, using a dedicated `deploy` user (not your
-personal key) in the `docker` group.
+`docs/nixos-migration.md` is the design record and the log of how the box got here.
+`docs/new-project.md` is how to add an app; `docs/disaster-recovery.md` is how to
+rebuild one.
 
-Deliberately not Dokploy/Coolify: they'd wrap this stack in a UI, but add a stateful
-control plane with its own upgrade path and failure modes. ~40 lines of compose you
-fully understand is the better trade at this size.
+## Deploying
 
-`cloud-init` only runs at first boot — there is no "re-run cloud-init" on an existing
-Hetzner server, so editing `cloud-init.yml` forces Terraform to destroy and recreate the
-box. `ops/` is how you add a package, config file, or systemd unit without that: `make
-provision` pushes `ops/systemd/` and runs `ops/provision.sh` over SSH as root,
-idempotently. `stacks/`'s `make up` is the same idea one layer up, for containers.
+**A host change** is a commit to `main`. comin polls every 60 seconds and switches the
+box to it. It only deploys a commit signed by my SSH key or by GitHub's web-flow key,
+and only a fast-forward of what it last deployed, so `main` is the source of truth and
+an old signed commit can't roll the box back. Branch protection on `main` requires
+signed commits and forbids force-pushes and deletion.
 
-## Setup
+**An app deploy** goes through the door, with no deploy key:
 
-Prerequisites: `terraform`, `rsync`, `sops`, `age` (`sudo pacman -S sops age`), an SSH key
-at `~/.ssh/id_rsa.pub`, a Hetzner Cloud API token, and a DigitalOcean token with DNS access.
+```
+app CI                                     box
+──────                                     ───
+build + push image (unchanged)
+opkssh login github     (GitHub vouches for the repo; no stored key)
+ssh <app>@hub ── stdin: compose.yml ─────► the login for that repo can run one thing:
+                 (tag filled in)            `sudo hub-deploy <its app>`. No shell, no
+                 + secrets.enc.env          forwarding, not in `docker`. hub-deploy, as
+                   (still encrypted)        root, takes a per-app lock, runs a policy
+                                            check, decrypts secrets with the hub key,
+                                            pulls → migrates while the old release
+                                            serves → `up -d`, and keeps the release.
+◄──────────────── log + exit code ─────────
+wait for /health to report the new SHA
+```
+
+CI proves which repo and environment it is with GitHub's OIDC token (opkssh); nothing
+is minted, copied, or leaked. Each app is registered in `hosts/hub/apps.nix` — repo,
+its numeric id, a pinned uid, its hostnames — which creates its login, binds it to that
+repo's `production` environment (which you restrict to `main` in GitHub), and limits it
+to `hub-deploy <app>`. A compromised repo can't touch another app.
+
+`hub-deploy` refuses anything not on its allowlist: `privileged`, host namespaces,
+added capabilities, the Docker socket, bind mounts outside the app's own `./data`,
+published ports, `build:`, routes to another app's hostnames, and so on. It fails
+closed: the running release keeps serving.
+
+## Setup and rebuilding
+
+Prerequisites: `terraform`, `sops`, `age`, `docker` (for `bin/nix` and
+`bin/install-box`), `dig`, `rsync`, and a Hetzner Cloud token plus a DigitalOcean token
+with DNS and Spaces access.
+
+Secrets are committed encrypted; you need the age key that decrypts them (see
+`docs/disaster-recovery.md`), not a fresh one. The Terraform tokens live in
+`terraform/secrets.enc.env` (a `.example` beside it lists the keys):
 
 ```sh
-make secrets-init                                # once: your age key + .sops.yaml
-make secrets FILE=terraform/secrets.enc.env      # tokens + Spaces keys, see the .example
-
 make init
 make plan
-make apply     # ~60s for the server, plus ~2min of cloud-init
+make apply        # create/update the server, Primary IPs, firewall, DNS, bucket
 ```
 
-Every `make` target that touches Terraform supplies credentials from that one encrypted
-file — nothing to `export`, no `terraform.tfvars`.
-
-Then bring up the platform stacks:
+Then install the OS. This **erases the server's disk**, installs NixOS from the repo,
+and on first boot restores every app's data from restic and redeploys its kept release:
 
 ```sh
-make secrets FILE=stacks/backup/secrets.enc.env  # see the .example alongside it
-make secrets FILE=stacks/traefik/admin-users.enc # docker run --rm httpd:alpine htpasswd -nbB <user> <pass>
-
-make up        # sync stacks/ to /srv/platform and `docker compose up -d` each one
-make provision # rsync ops/ and apply it over root SSH (packages, config files, systemd units)
+bin/install-box 2.31.71.76     # refuses unless the IP is what ssh.waqasali.dev resolves to
 ```
 
-## Verifying
+`bin/install-box` builds on the server itself (it's x86_64, unlike this Mac) and
+installs the box's host key from this repo, so sops-nix can decrypt the hub key and
+platform secrets on first boot. From then on the box updates itself; `make apply` is
+only for the cloud layer.
 
-After `make up`, hit an admin surface (see below) or any project's own `Host()`:
-
-```sh
-curl -sI https://logs.waqasali.dev | head -1     # expect HTTP/1.1 401 (needs auth)
-```
-
-A valid certificate with no manual step means DNS, Traefik, ACME and the `edge` network
-are all correct. If it doesn't appear, `make logs` and check for ACME errors — usually DNS
-hasn't propagated yet.
-
-## Secrets
-
-Every credential this repo needs is committed here, sops-encrypted to a single `age` key
-that only you hold.
-
-| File | Holds | Used by |
-|---|---|---|
-| `terraform/secrets.enc.env` | Hetzner + DigitalOcean tokens, account-level Spaces keys | Every `make` target that runs Terraform |
-| `stacks/backup/secrets.enc.env` | Scoped `hub-backup` Spaces key, restic repo + password | `backup.timer` on the box |
-| `stacks/traefik/admin-users.enc` | bcrypt htpasswd for the admin UIs | Traefik's `admin-auth` middleware |
-
-Each has a committed `.example` next to it listing the keys it expects.
-
-```sh
-make secrets-init                                # once, ever
-make secrets FILE=stacks/backup/secrets.enc.env  # add, edit, or rotate
-```
-
-`make secrets` opens `$EDITOR` on the decrypted content and re-encrypts on save.
-`.sops.yaml` (committed — it's public-key material) names the recipient; sops finds your
-private key at `~/.config/sops/age/keys.txt` on its own.
-
-**Back up `~/.config/sops/age/keys.txt` to your password manager.** It is the only thing
-that can decrypt this repo, and nothing else has a copy.
-
-Encrypted-and-committed rather than plaintext-and-gitignored, since a gitignore rule does
-nothing once a file's already been `git add`ed — which is how a real credential nearly
-ended up in this repo's history.
-
-### How it reaches the box
-
-`make sync` decrypts on **your laptop**, into a throwaway staging directory, and rsyncs
-the plaintext across at 0600. The box holds no age key, no `sops` binary, and no way to
-decrypt anything in this repo.
-
-This replaced keeping the key on the box and decrypting at runtime, which was worse: root
-on the box already had both the key and everything it decrypts, while a key that exists
-in exactly one place dies with the disk, orphaning every encrypted file on rebuild.
-Decrypting locally means **a rebuild is now cheap**, and **root on the box only reads the
-secrets that box uses** — never the Terraform tokens, which stay laptop-only.
-
-### Admin auth
-
-Dozzle (and any future admin surface) sits behind Traefik's `admin-auth` middleware
-(`stacks/traefik/dynamic/middlewares.yml`), backed by an htpasswd file. Generate a line
-with `docker run --rm httpd:alpine htpasswd -nbB <user> <password>` and put it in
-`stacks/traefik/admin-users.enc`. `make sync` writes it to
-`/srv/platform/traefik/admin-users`; Traefik's file provider reloads it live.
-
-If a secret fails to decrypt, `make sync` aborts before rsync runs.
-
-## Backups
-
-`restic` runs nightly (`backup.timer`, 03:00 UTC, installed via `make provision`) against
-every `/srv/*/data`, plus a `pg_dumpall` of any running Postgres container first.
-Retention is 7 daily / 4 weekly / 3 monthly, auto-pruned.
-
-Credentials come from `stacks/backup/secrets.enc.env`, decrypted by `make sync` to
-`/srv/platform/backup/.env`. The scoped `hub-backup` Spaces key is separate from the one
-authenticating Terraform's state backend — get its values with `terraform output -raw
-backup_access_key_id` / `backup_secret_access_key`.
-
-**`RESTIC_PASSWORD` has no recovery path.** Losing it makes every backup in Spaces
-unrecoverable. Save it somewhere durable, separate from this repo.
-
-To restore, on the box:
-
-```sh
-cd /srv/platform/backup && set -a && . ./.env && set +a && export HOME=/root
-restic snapshots                          # find the snapshot you want
-restic restore latest --target /somewhere # or a specific snapshot ID instead of `latest`
-```
+The whole system can be built locally without installing anything, in a Linux
+container: `bin/nix build .#nixosConfigurations.hub.config.system.build.toplevel`.
 
 ## Everyday commands
 
 ```sh
-make up        # sync stacks and bring them up
-make provision # apply ops/ (packages, config files, systemd units) to the existing box
+make check     # evaluate the whole system: types, options, assertions (no build)
+make build     # build everything, as CI does
+make test-door # the deploy door's policy tests, natively (~2s)
+make show UNIT=backup.service   # read a generated unit; ETC=ssh/sshd_config for /etc
+make ssh       # shell on the box (root)
 make ps        # what is running
 make logs      # tail traefik
-make ssh       # shell on the box
-make ip        # public IPv4
+make disk      # disk usage, and when Docker cleanup last ran
+make prune     # run the weekly Docker cleanup now
+make ip        # the box's public IPv4
 ```
 
-## Adding a project
+## Secrets
 
-Attach to the external `edge` network and declare a host rule:
+Every credential is committed here, sops-encrypted. `.sops.yaml` is public-key
+material, and three recipients matter:
 
-```yaml
-services:
-  web:
-    image: ghcr.io/waqasaliabbasi/my-project:sha-abc1234
-    restart: always
-    labels:
-      - traefik.enable=true
-      - traefik.http.routers.myproject.rule=Host(`my-project.waqasali.dev`)
-      - traefik.http.routers.myproject.tls.certresolver=le
-    networks: [edge, default]
-    mem_limit: 512m
+| Recipient | Decrypts | Held by |
+|---|---|---|
+| your age key | everything in this repo | you, and your password manager |
+| the **hub key** (`hosts/hub/keys/hub.age.pub`) | app secrets under `projects/` | the box, via `/run/secrets` |
+| the box's **host key** (age form) | the box's own secrets under `hosts/hub/` and `stacks/` | only the box |
 
-networks:
-  edge:
-    external: true
+The hub key is permanent — it survives rebuilds and OS upgrades — and is what lets the
+box decrypt each app's secrets at deploy while CI never sees plaintext or a key. The
+box's host key is pre-generated and stored in this repo (encrypted to you), so a rebuilt
+box has the same one. App repos add the hub key to their own `.sops.yaml`.
+
+Files:
+
+| File | Holds | Used by |
+|---|---|---|
+| `terraform/secrets.enc.env` | Hetzner + DigitalOcean tokens, account-level Spaces keys | Terraform |
+| `hosts/hub/secrets.enc.yaml` | the hub key, the GHCR read token | sops-nix on the box |
+| `stacks/backup/secrets.enc.env` | scoped `hub-backup` Spaces key, restic repo + password | the backup timer |
+| `stacks/traefik/admin-users.enc` | bcrypt htpasswd for the admin UIs | Traefik |
+| `projects/*/secrets.enc.env` | each project's own secrets | the box, at deploy |
+
+```sh
+make secrets FILE=stacks/backup/secrets.enc.env   # opens $EDITOR, re-encrypts on save
 ```
 
-Router names (`myproject` above) must be unique across the whole box. Put the stack in
-`/srv/my-project/` and keep anything stateful under `/srv/my-project/data/` so the backup
-job picks it up automatically. Set `mem_limit` on every service — a single box with no HA
-can't let one runaway container OOM a neighbour.
+sops finds your private key at its macOS default,
+`~/Library/Application Support/sops/age/keys.txt`, with no flags. **Back it up to your
+password manager.** It decrypts everything here, including the host key, the hub key and
+`RESTIC_PASSWORD`; nothing else has a copy. Losing it means every backup in Spaces is
+unreadable forever.
 
-A project that executes untrusted input — an LLM agent with a shell, user-submitted code —
-doesn't go on `edge` at all. It gets a quarantine network of its own, shared with nothing
-but Traefik. See `docs/new-project.md`.
+On the box, sops-nix decrypts its secrets into `/run/secrets`, which is in memory.
+
+## Backups
+
+`restic` runs hourly against every `/srv/*/data` and `/srv/*/.release`, plus a
+`pg_dumpall` of any running Postgres first. One snapshot holds the whole box at one
+moment. Retention is 24 hourly / 7 daily / 4 weekly / 3 monthly, applied daily and
+grouped by tag so adding an app doesn't fork the group. The scoped `hub-backup` Spaces
+key is separate from the one authenticating Terraform's state backend.
+
+Neither backups nor the restore marker exists on a box that hasn't been restored yet,
+so an empty fresh box never becomes the newest snapshot.
+
+A fresh box restores itself in order: platform stacks start, `hub-restore` restores each
+app's data and `.release` from the newest snapshot that has it, then `hub-redeploy`
+deploys every kept release through the door, policy check included. No clicks. Manual
+restore is in `docs/disaster-recovery.md`.
 
 ## Sizing
 
@@ -210,40 +194,34 @@ but Traefik. See `docs/new-project.md`.
 | FreshRSS | ~0.3 GB |
 | **Subtotal** | **~2.2 GB** |
 
-Running on a Hetzner **CX33** (4 vCPU / 8 GB, fsn1, ~€8/mo) for headroom — builds,
-Postgres restores, and traffic spikes all want it. A **CX22** (2 vCPU / 4 GB, ~€4.35/mo)
-fits today's workload with ~1.5 GB spare if the floor price matters more. Verify current
-Hetzner pricing at order time.
+Running on a Hetzner **CX33** (4 vCPU / 8 GB, fsn1) for headroom — builds, Postgres
+restores and traffic spikes all want it. Single box, no HA: reboots are downtime, on
+purpose.
 
 ## Known tradeoffs
 
 - **Only the socket proxy holds the Docker socket.** Traefik and Dozzle talk to a
   GET-only filtered API (`socket-proxy` in `stacks/traefik/compose.yml`, on an
-  `--internal` network created by `make provision`), so compromising either yields
-  container metadata and logs, not root on the host.
-- **`edge` is flat, so untrusted workloads get their own network.** Anything on `edge` can
-  reach anything else, and most of it authenticates nothing from inside the perimeter. A
-  workload that runs untrusted input (an LLM with a real shell, user-submitted code) sits
-  alone with Traefik on a network of its own instead (`docs/new-project.md`). That bounds
-  lateral movement, not outbound: it still reaches the whole internet.
+  `--internal` network), so compromising either yields container metadata and logs, not
+  root on the host.
+- **`edge` is flat.** Anything on `edge` can reach anything else, and most of it
+  authenticates nothing from inside the perimeter. A workload that runs untrusted input
+  would need to sit alone with Traefik on a network of its own; the door only allows
+  `edge` today, so that needs a hub-side change before such a project is registered
+  (`docs/new-project.md`).
 - **Backups are versioned, not immutable.** The box's readwrite Spaces key could
-  `restic forget` everything; bucket versioning keeps deleted objects recoverable
-  for 30 days. The same key can still purge versions via the raw S3 API — Spaces
-  has no object lock, so true immutability would need a second repo elsewhere.
-- **Single box, no HA.** Reboots are downtime. Deliberate.
-- **`user_data` changes replace the server.** Why `cloud-init.yml` is frozen after day one
-  and `ops/`/`make provision` exists for everything after.
+  `restic forget` everything; bucket versioning keeps deleted objects recoverable for 30
+  days. The same key can still purge versions via the raw S3 API — Spaces has no object
+  lock.
+- **`hub-deploy` is our own security-critical code.** Small, policy-checked, and covered
+  by tests for every refusal, but not a product. The alternative — a `deploy` user in
+  the `docker` group with a key in every repo — was root-equivalent from any app.
 - **Real users share the box with experiments.** StudentBase's traffic runs alongside
-  side-project containers you're actively breaking. Mitigated by `mem_limit` on every
-  service plus restore-tested backups — not HA, but enough to make failure recoverable.
+  side-project containers being actively broken. Mitigated by `mem_limit` on every
+  service plus restore-tested backups.
 
-## Migrating from the K3s attempt
+## Adding a project
 
-This repo previously provisioned single-node K3s on DigitalOcean. K3s' ~1 GB
-control-plane overhead was too much for an 8 GB box that also hosts StudentBase, so it
-was replaced with plain Docker + Traefik, which does the same routing job for ~200 MB.
-
-Terraform state moved to a new key (`hub.tfstate`); the old state at
-`terraform-server.tfstate` is untouched. **Check the DigitalOcean console for leftover
-resources from that attempt** — a `hub-k3s-cluster` droplet, the `hub-k3s-key` SSH key,
-and a `hub` A record — and remove them by hand.
+See `docs/new-project.md`. In short: register it in `hosts/hub/apps.nix`, give it a
+compose file that the door's policy allows, and have its workflow call
+`WaqasAliAbbasi/hub/.github/workflows/deploy.yml@main` with `id-token: write`.

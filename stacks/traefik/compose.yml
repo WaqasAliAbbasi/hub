@@ -12,14 +12,14 @@ services:
     volumes:
       - ./traefik.yml:/etc/traefik/traefik.yml:ro
       - ./dynamic:/etc/traefik/dynamic:ro
-      # `make sync` decrypts it to ./admin-users on the old box; on NixOS, sops-nix
-      # puts it in /run/secrets and the systemd unit sets ADMIN_USERS_FILE.
+      # sops-nix decrypts it to /run/secrets, and the stack unit (hosts/hub/
+      # stacks.nix) sets ADMIN_USERS_FILE; the default is for running this by hand.
       - ${ADMIN_USERS_FILE:-./admin-users}:/etc/traefik/admin-users:ro
       # Named volume: Traefik writes acme.json at 0600 and refuses wider permissions.
       - acme:/acme
     # Traefik joins every routable network — it is the only thing that needs to
-    # reach all of them. Each quarantined project (see ops/provision.sh) adds one
-    # here, and `make platform` to recreate the container onto it.
+    # reach all of them. A quarantined project (see docs/new-project.md) adds one
+    # here, then the stack unit is restarted to recreate the container onto it.
     networks:
       - edge
       - socket-proxy
@@ -38,7 +38,7 @@ services:
   # The only container holding the real Docker socket. Traefik and Dozzle talk to
   # this instead, so compromising either yields a read-only, GET-only slice of the
   # API (no exec, no create, no volumes) rather than root on the host. Lives on
-  # `socket-proxy`, an --internal network created by ops/provision.sh — never on
+  # `socket-proxy`, an --internal network created by NixOS (docker-networks) — never on
   # `edge`, so nothing routable can reach it.
   socket-proxy:
     image: tecnativa/docker-socket-proxy:v0.5.0@sha256:1f5038b54f06c3e18422902cf00ba21803d1c97805aae032e5e6673d532d3459

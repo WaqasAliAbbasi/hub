@@ -59,7 +59,8 @@ jobs:
   deploy:
     runs-on: ubuntu-latest
     # Created in each calling repo, deployable from `main` only. The box's door trusts
-    # exactly this: the token's `sub` is `repo:<caller>:environment:production`.
+    # exactly this environment's `sub`, which carries the owner and repo ids (see
+    # hosts/hub/apps.nix, repoId).
     environment: production
     permissions:
       contents: read

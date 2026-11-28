@@ -1,26 +1,54 @@
 # Adding a new project
 
-A project is a directory on the box (`/srv/<project>/`) plus a repo that owns its own
-`compose.yml` and deploy workflow. Nothing in `hub` changes.
+An app is its own repo with a `compose.yml` and a deploy workflow, plus **one entry in
+hub's `hosts/hub/apps.nix`**. That entry is the whole registration: it creates the app's
+login on the box, binds it to the repo's `production` environment, and limits it to
+`hub-deploy <app>`. There are no deploy keys and no secrets in CI.
 
-## 1. Compose file
+## 1. Register it in apps.nix
 
-In your app's own repo, at `compose.yml`:
+In `hosts/hub/apps.nix`, add the app. This is a hub change: commit it to `main` (signed),
+and comin applies it within a minute.
+
+```nix
+myproject = {
+  repo = "WaqasAliAbbasi/myproject";
+  repoId = 123456789;                       # gh api repos/WaqasAliAbbasi/myproject --jq .id
+  uid = 2105;                               # pinned; unused; never 33 or 999
+  hosts = [ "myproject.waqasali.dev" ];     # every Host() its routers may answer for
+  # preDeploy = "migrate";                  # optional, see step 5
+};
+```
+
+- `repoId` matters: GitHub's OIDC `sub` carries the owner and repo **ids**, so a
+  re-created repo of the same name can't inherit the login.
+- `uid` is the login's uid (group `door`, gid 2100). Pick an unused one; the assertion in
+  `configuration.nix` keeps 33 (FreshRSS data) and 999 (Postgres data) free.
+- `hosts` is an allowlist. A Traefik router of this app may only name these hostnames,
+  so one app can't claim another's.
+
+The app's repo needs a GitHub **environment named `production`**, with a deployment
+branch policy that allows only `main`. The reusable workflow runs its job in that
+environment, and the token's `sub` proves it.
+
+## 2. Compose file
+
+At `compose.yml` in the app's repo:
 
 ```yaml
-name: <project>
+name: myproject
 
 services:
   web:
-    image: ghcr.io/<org>/<repo>:${IMAGE_TAG}
+    image: ghcr.io/waqasaliabbasi/myproject:${IMAGE_TAG}
     restart: always
     volumes:
-      - ./data:/path/to/app/data
+      - ./data:/app/data
     labels:
       - traefik.enable=true
-      - traefik.http.routers.<project>.rule=Host(`<project>.waqasali.dev`)
-      - traefik.http.routers.<project>.tls.certresolver=le
-      - traefik.http.services.<project>.loadbalancer.server.port=<container-port>
+      - traefik.http.routers.myproject.rule=Host(`myproject.waqasali.dev`)
+      - traefik.http.routers.myproject.tls.certresolver=le
+      - traefik.http.services.myproject.loadbalancer.server.port=3000
     networks:
       - edge
     mem_limit: 512m
@@ -32,121 +60,138 @@ networks:
     external: true
 ```
 
-`image` must use the literal `${IMAGE_TAG}` placeholder — the deploy workflow substitutes
-it with the git SHA it just built, so a rollback is just re-running an old workflow run.
-Set `mem_limit` so a runaway container can't OOM everything else on the box.
+- `name:` must equal the app key in `apps.nix`.
+- The image tag is the literal `${IMAGE_TAG}`; the workflow substitutes the git SHA it
+  built. A rollback is re-running an old workflow run.
+- State under `./data`; the backup walks `/srv/*/data`, and a named volume is invisible
+  to it.
+- `mem_limit` on every service: one box, no HA, and no runaway container should OOM its
+  neighbours.
+- `*.waqasali.dev` is a wildcard record already pointing at the box, so Traefik obtains
+  the certificate with no DNS change.
 
-If the app has state worth keeping, bind-mount it at `./data` rather than a named
-volume — the nightly backup only walks `/srv/*/data`, and a named volume is invisible to
-it. `*.waqasali.dev` is a wildcard DNS record already pointed at the box, so a new
-subdomain needs no DNS change — Traefik requests the cert itself.
+### What the door allows
 
-### If the project shouldn't see its neighbours
+`hub-deploy` policy-checks the compose file before starting anything, and **fails
+closed**. In particular it refuses:
 
-`edge` is flat: every container on it can reach every other, and most of them — Traefik's
-API, Dozzle, a database, an internal MCP server — trust anything already inside the
-perimeter. That's fine for code you wrote. It isn't for a workload that executes untrusted
-input: an LLM agent with a shell, user-submitted code, a third-party image.
+- `privileged`, host `network`/`pid`/`ipc`/`userns`, `cap_add`, `devices`, disabling
+  seccomp or AppArmor, and missing `no-new-privileges`;
+- the Docker socket and the `socket-proxy` network;
+- any bind mount outside `./data` (other than the managed `.env`), and nested or
+  symlinked binds;
+- published `ports` — everything goes through Traefik;
+- `build:` (images only), `env_file` other than `.env`, `include`, `extends`;
+- named volumes or networks that set `name`, `external` (other than `edge`) or driver
+  options;
+- Traefik labels it doesn't recognise, router/service/middleware names other than
+  `<app>` or `<app>-*`, routes to another app's hostnames, `server.url`, and
+  `forwardauth`.
+- any `COMPOSE_*`/`DOCKER_*` variables in the secrets file.
 
-Give that project a network of its own, holding nothing but it and Traefik. **This is the
-one case that does change `hub`:**
+The checks run on `docker compose config`, and the refusals are covered by tests in
+`hosts/hub/door/`.
 
-1. `ops/provision.sh`, next to the `socket-proxy` block, then `make provision`:
+### Networks and isolation
 
-   ```sh
-   docker network inspect <project> >/dev/null 2>&1 || docker network create <project>
-   ```
+Internal networks you declare in the app's own compose are fine (a database off `edge`,
+for example). But `edge` is the **only** external network the door allows. A whole
+project that must not see its neighbours — an agent with a shell, user-submitted code —
+is **not supported through the door yet**: it would need a hub change (create a shared
+network, attach Traefik to it, extend the door's allowlist). Until that exists, don't
+register an untrusted workload.
 
-   No `--internal` unless the app needs no outbound at all — a plain bridge still NATs
-   out, it just has no neighbours.
+### Writing to ./data
 
-2. `stacks/traefik/compose.yml` — add `<project>` to Traefik's `networks:` list and to the
-   `networks:` block as `external: true`, then `make platform`.
+hub-deploy creates a missing `/srv/<app>/data` owned by uid 1000. Restored data keeps
+its original numeric owner (Postgres 999, FreshRSS 33). If an image runs as a different
+non-root user and can't write to a fresh `./data`, set `user: "1000:1000"` on the
+service; the symptom is a permission error looping under `restart: always`.
 
-3. In the project's own compose file, swap `edge` for `<project>` **and add the label**:
+## 3. Deploy workflow
 
-   ```yaml
-       labels:
-         - traefik.docker.network=<project>
-   ```
-
-   Don't skip it. `traefik.yml` defaults `providers.docker.network` to `edge`, so without
-   the label Traefik falls back to the container's first network — right while there's
-   only one, but it's Go map iteration order, so adding a second later turns routing into
-   a coin flip.
-
-One network per project, not a shared `untrusted` one — two quarantined workloads on the
-same bridge can reach each other, which is the property you were removing. If such a
-project needs a neighbour, route it over that neighbour's public hostname so it passes
-through that service's own auth.
-
-## 2. Deploy workflow
-
-In your app's own repo, at `.github/workflows/deploy.yml`:
+In the app's repo, at `.github/workflows/deploy.yml`:
 
 ```yaml
 name: deploy
+
 on:
   push:
     branches: [main]
 
+# Deploys onto one box: queue, don't cancel, so two merges can't race.
+concurrency:
+  group: deploy-myproject
+  cancel-in-progress: false
+
 jobs:
   deploy:
-    uses: waqasaliabbasi/hub/.github/workflows/deploy.yml@main
+    uses: WaqasAliAbbasi/hub/.github/workflows/deploy.yml@main
     with:
-      project: <project>
-      host: <project>.waqasali.dev
-    secrets:
-      SSH_HOST: ${{ secrets.HUB_SSH_HOST }}
-      SSH_KEY: ${{ secrets.HUB_SSH_KEY }}
+      project: myproject
+      host: myproject.waqasali.dev
     permissions:
       contents: read
-      packages: write
+      packages: write   # push the image
+      id-token: write   # the OIDC token that opens the door
 ```
 
-`HUB_SSH_HOST` is the box's IP (`make ip` in `hub`). `HUB_SSH_KEY` is the CI deploy
-private key — never committed anywhere. Both are repo secrets on the app repo, not `hub`.
+No secrets. The workflow builds and pushes the image, logs in with `opkssh` using the
+OIDC token, sends `compose.yml` and `secrets.enc.env` (still encrypted) over SSH as its
+app login, and the login's forced command does the rest.
 
-## 3. Secrets (only if the app needs them)
+### `/health`
 
-Commit them encrypted, next to the compose file that consumes them:
+For a built app, the workflow waits until `https://<host>/health` returns JSON whose
+`sha` is the commit it just built. Bake the SHA in last in the Dockerfile:
 
-```sh
-make secrets FILE=projects/<project>/secrets.enc.env   # opens $EDITOR, encrypts on save
+```dockerfile
+ARG GIT_SHA=dev
+ENV GIT_SHA=$GIT_SHA
 ```
 
-Point the workflow at it with `secrets-path:` and pass `SOPS_AGE_KEY`:
+and serve `{"ok": true, "sha": "<GIT_SHA>"}`. For a `build: false` project (an
+off-the-shelf image), only the status of `health-path` is checked.
+
+## 4. Secrets (only if the app needs them)
+
+Commit them encrypted beside the compose file. In the app repo, add the **hub key** —
+public half at `hosts/hub/keys/hub.age.pub` in this repo — as a second recipient:
 
 ```yaml
-    with:
-      secrets-path: projects/<project>/secrets.enc.env
-    secrets:
-      SOPS_AGE_KEY: ${{ secrets.SOPS_AGE_KEY }}
+# .sops.yaml in the app repo
+creation_rules:
+  - path_regex: \.enc\.env$
+    age: >-
+      age1ewmzg…,      # you
+      age1s7dnd…       # the hub key (hosts/hub/keys/hub.age.pub)
 ```
 
-On every deploy the workflow decrypts it to
-`/srv/<project>/.env` at 0600, before `docker compose up`, so `env_file: .env` just works.
+Then create or re-key it:
 
-This needs `make secrets-ci-init`, once ever, which mints a second age key scoped to
-`projects/**` that only CI holds. Terraform and platform-stack secrets stay laptop-only.
+```sh
+sops secrets.enc.env        # or: sops updatekeys secrets.enc.env
+```
 
-If the app writes to `./data` as a non-root user, add `user: "1000:1000"` to the service —
-the workflow creates `/srv/<project>/data` as `deploy` (uid 1000), and an image with its
-own baked-in user typically can't write to it otherwise. Symptom: a permission error on
-startup, looping via `restart: always`. `chown` isn't the fix; `deploy` has no sudo.
+The workflow sends `secrets.enc.env` as is (the default `secrets-path`); the box
+decrypts it with the hub key to `/srv/<app>/.env` at 0600 before `up -d`, so
+`env_file: .env` just works. CI never sees plaintext and holds no decryption key.
 
-## 4. Pre-deploy step (schema migrations, mostly)
+If you're migrating an old app, delete its `HUB_SSH_HOST`, `HUB_SSH_KEY` and
+`SOPS_AGE_KEY` repo secrets; none are used any more.
 
-`pre-deploy-service` names a compose service the workflow runs **to completion** between
-`docker compose pull` and `up -d`. A non-zero exit aborts the deploy with production
-untouched. Schema migrations are the case this exists for; anything that must succeed
-before new code starts fits.
+## 5. Pre-deploy step (schema migrations, mostly)
 
-Add the service, behind a profile so `up -d` never starts it:
+A service the door runs **to completion** between pulling and `up -d`. A non-zero exit
+aborts the deploy with production untouched. Because the previous release is still
+serving, a migration must be backwards-compatible: expand/contract, never a rename in
+one step.
+
+Declare the service in the app's compose, behind a profile so `up -d` never starts it:
 
 ```yaml
   migrate:
-    image: ghcr.io/<org>/<repo>:${IMAGE_TAG}
+    image: ghcr.io/waqasaliabbasi/myproject:${PRE_DEPLOY_IMAGE_TAG}
     command: ["./bin/migrate"]
     profiles: [migrate]
     env_file: .env
@@ -156,64 +201,48 @@ Add the service, behind a profile so `up -d` never starts it:
     restart: "no"
 ```
 
-```yaml
-      pre-deploy-service: migrate
+and name it in `apps.nix`:
+
+```nix
+  preDeploy = "migrate";
 ```
 
-The profile is required, not stylistic — the workflow fails the deploy if the service is
-missing from `docker compose config --services`, because a non-profiled one would be
-started a second time by `up -d`, concurrently with the app it just ran for.
+(The profile is required: `up -d` would otherwise start it a second time, concurrently
+with the app it just migrated.)
 
-Because it runs while the **previous** release is still serving, a migration must be
-backwards-compatible with the code already deployed: expand/contract (add nullable,
-backfill, drop in a later deploy), never a rename in one step.
-
-### When the tooling can't ship in the runtime image
-
-Often it shouldn't: a migration CLI is usually a devDependency stripped from the runtime
-image, and the container serving traffic has no business holding rights to rewrite the
-schema. `pre-deploy-target` names a Dockerfile stage that does have them:
+If the migration tooling can't ship in the runtime image — usually it's a devDependency
+stripped from it — add a Dockerfile stage and pass it as `pre-deploy-target` to the
+workflow:
 
 ```yaml
-      pre-deploy-service: migrate   # compose service to run
-      pre-deploy-target: migrate    # Dockerfile stage to build it from
+    with:
+      pre-deploy-target: migrate   # built as :sha-<sha>-migrate
 ```
 
-That stage is built and pushed as `:sha-<sha>-<target>` alongside the app image and
-substituted into compose as `${PRE_DEPLOY_IMAGE_TAG}` — use that in place of
-`${IMAGE_TAG}` on the service above. It needs `build: true`; the workflow fails fast if
-not. Omit `pre-deploy-target` and `${PRE_DEPLOY_IMAGE_TAG}` resolves to the app image, so
-either shape substitutes cleanly.
+It's substituted as `${PRE_DEPLOY_IMAGE_TAG}` and requires `build: true`; omit it and
+that variable resolves to the app image, so either shape substitutes cleanly.
 
-`StudentBase` does this with `prisma migrate deploy`.
+## 6. First deploy
 
-## 5. First deploy
-
-Push to `main`. The workflow builds the image, pushes it to GHCR, copies `compose.yml` to
-`/srv/<project>/` on the box, and runs `docker compose up -d` there, then polls
-`https://<project>.waqasali.dev` until it responds.
-
-## Done when
-
-The app is live at `https://<project>.waqasali.dev` with a valid certificate, and every
-subsequent deploy is a `git push` — no SSH, no Terraform, no edit to `hub`.
+Push to `main`. It builds the image, pushes it, goes through the door, and waits for
+`/health` to report the commit. The app is live at `https://<host>` with a Let's Encrypt
+certificate, and every later deploy is a push.
 
 ## Retiring a project
 
-1. **Remove it from git.** For a project in this repo, delete `projects/<project>/` and
-   its `deploy-<project>.yml`, then merge. For a project in its own repo, delete or
-   disable that repo's deploy workflow. Nothing is torn down yet: the containers keep
-   running until step 2.
-2. **Run the `retire` workflow** (Actions → retire → Run workflow, on `main`), typing
-   the project name twice. It stops the containers, deletes the decrypted `.env`, and
-   moves `/srv/<project>` to `/srv/.retired/<project>-<timestamp>`. It refuses to run
-   while the project is still in this repo.
-3. **Clean up outside the box:** DNS records, OAuth apps, API keys, and anything that
-   still points at the hostname.
+1. Remove its entry from `hosts/hub/apps.nix`, commit (signed) and merge. comin removes
+   the login; nothing else is torn down yet.
+2. As root, archive it:
 
-Retiring is deliberately manual. A deploy is safe to repeat; a teardown isn't, and an
-accidental `git rm` must never be what deletes production data. So the workflow archives
-instead of deleting. To undo, `mv` the folder back and redeploy. The archive sits outside
-the backup glob (`/srv/*/data`), so new snapshots skip it. Once you're sure, delete it by
-hand with `rm -rf /srv/.retired/<project>-*` (use `sudo` if the container wrote files as
-another uid).
+   ```sh
+   ssh root@ssh.waqasali.dev hub-deploy --retire <project>
+   ```
+
+   It stops the containers (`down`, volumes kept), deletes the decrypted `.env`, and
+   moves `/srv/<project>` to `/srv/.retired/<project>-<timestamp>`. It refuses while the
+   app is still in `apps.nix`, so a deploy can't recreate it mid-retire.
+3. Clean up outside the box: DNS records, OAuth apps, API keys, repo secrets.
+
+Retiring is deliberately manual and archives instead of deleting. To undo, `mv` the
+folder back, restore the `apps.nix` entry, and redeploy. The archive is outside the
+backup glob, so new snapshots skip it; delete it by hand once you're sure.

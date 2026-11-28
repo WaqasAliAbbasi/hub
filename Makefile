@@ -1,18 +1,18 @@
 TF       := terraform -chdir=terraform
-AGE_KEY  := $(HOME)/.config/sops/age/keys.txt
 
-# Outside the repo (uncommittable) and outside $(AGE_KEY)'s dir (sops won't load it by accident).
-CI_KEYS  := $(HOME)/hub-ci-keys
+# sops' default age key location on macOS. `sops` finds it with no flags; this is
+# only for `make secrets-init`, which is a no-op once .sops.yaml exists (it always
+# does, it's committed).
+AGE_KEY  := $(HOME)/Library/Application Support/sops/age/keys.txt
 
 # Wraps every terraform command so credentials don't need sourcing separately.
 TFENV     = sops exec-env terraform/secrets.enc.env
 
-# `=` not `:=`: only evaluated (and only decrypts) by targets that need it.
-HUB_IP    = $(shell $(TFENV) '$(TF) output -raw server_ipv4' 2>/dev/null)
-SSH       = ssh deploy@$(HUB_IP)
-ROOT_SSH  = ssh root@$(HUB_IP)
+# Stable: DNS points at the Primary IPs, which outlive any one server. See
+# docs/disaster-recovery.md.
+BOX      := root@ssh.waqasali.dev
 
-.PHONY: help secrets-init secrets-ci-init secrets init fmt validate plan apply destroy ip ssh sync platform up logs ps disk prune provision check show build test-door
+.PHONY: help secrets-init secrets init fmt validate plan apply destroy ip ssh ps logs disk prune check show build test-door
 
 help:
 	@echo "First time only:"
@@ -22,16 +22,14 @@ help:
 	@echo "  make init      terraform init"
 	@echo "  make plan      terraform plan"
 	@echo "  make apply     create/update the server, firewall and DNS"
+	@echo "  make ip        the box's public IPv4"
 	@echo ""
-	@echo "Platform stacks (often):"
-	@echo "  make up        sync stacks/ to the box and bring them up"
-	@echo "  make sync      sync stacks/ only"
+	@echo "On the box (read-only, by hand):"
+	@echo "  make ssh       shell on the box (root)"
 	@echo "  make ps        what is running"
 	@echo "  make logs      tail traefik"
 	@echo "  make disk      disk usage, and when cleanup last ran"
-	@echo "  make prune     run the weekly cleanup now"
-	@echo "  make provision apply ops/ (packages, systemd units) to the existing box"
-	@echo "  make ssh       shell on the box"
+	@echo "  make prune     run the weekly Docker cleanup now"
 	@echo ""
 	@echo "NixOS box (fastest first):"
 	@echo "  make test-door             the deploy door's policy tests, natively (~2s)"
@@ -42,14 +40,12 @@ help:
 	@echo ""
 	@echo "Secrets:"
 	@echo "  make secrets FILE=stacks/backup/secrets.enc.env   edit (or create) one secret"
-	@echo "  make secrets-ci-init                              let CI decrypt projects/ secrets (once)"
 
 # --------------------------------------------------------------------- secrets
 
-# Your age keypair, at sops' default path — no flags needed on any sops command below.
-# Back the private key up to your password manager; nothing else holds a copy.
-# Refuses to overwrite an existing .sops.yaml (would silently drop the CI recipient
-# that secrets-ci-init adds).
+# Your age keypair. Back the private key up to your password manager; nothing else
+# holds a copy. Refuses to overwrite an existing .sops.yaml (this repo's has the hub
+# key and the box's host key as extra recipients, which a fresh file would drop).
 secrets-init:
 	@set -e; \
 	if [ -f .sops.yaml ]; then \
@@ -58,7 +54,7 @@ secrets-init:
 		exit 0; \
 	fi; \
 	if [ ! -f "$(AGE_KEY)" ]; then \
-		mkdir -p "$$(dirname $(AGE_KEY))"; \
+		mkdir -p "$$(dirname "$(AGE_KEY)")"; \
 		age-keygen -o "$(AGE_KEY)"; \
 		chmod 0600 "$(AGE_KEY)"; \
 		echo "==> created $(AGE_KEY) — back this up to your password manager NOW"; \
@@ -74,62 +70,6 @@ secrets-init:
 		'  - path_regex: \.enc(\.env)?$$' \
 		"    age: $$pub" > .sops.yaml; \
 	echo "==> wrote .sops.yaml for $$pub"
-
-# Adds a second age key that only CI holds, so the deploy workflow can decrypt a
-# project's secrets and write /srv/<project>/.env itself.
-#
-# Scoped to projects/** — terraform's tokens and the restic password stay
-# laptop-only. CI already has root-equivalent box access via HUB_SSH_KEY, so this
-# grants nothing new there; it just avoids also handing over the accounts the box
-# is built from.
-#
-# Private key lands at $(CI_KEYS)/ci_age.txt, 0600, for you to file away — not
-# printed-and-shredded, since a terminal-only copy is unrecoverable the moment
-# the window closes.
-secrets-ci-init:
-	@set -e; \
-	test -f .sops.yaml || { echo "no .sops.yaml — run 'make secrets-init' first"; exit 1; }; \
-	if grep -q '^  - path_regex: \^projects/' .sops.yaml; then \
-		echo "CI rule already present in .sops.yaml — nothing to do."; \
-		echo "To rotate the CI key: edit .sops.yaml by hand, then run"; \
-		echo "'sops updatekeys' on every projects/*/secrets.enc.env."; \
-		exit 0; \
-	fi; \
-	mine=$$(sed -n 's/^    age: //p' .sops.yaml | head -1); \
-	test -n "$$mine" || { echo "could not read your recipient from .sops.yaml"; exit 1; }; \
-	mkdir -p "$(CI_KEYS)"; chmod 0700 "$(CI_KEYS)"; \
-	tmp="$(CI_KEYS)/ci_age.txt"; \
-	test ! -e "$$tmp" || { echo "$$tmp already exists — file it and remove it before rerunning"; exit 1; }; \
-	(umask 077; age-keygen -o "$$tmp" 2>/dev/null); \
-	cipub=$$(sed -n 's/^# public key: //p' "$$tmp"); \
-	test -n "$$cipub" || { echo "age-keygen produced no public key line"; exit 1; }; \
-	printf '%s\n' \
-		'# Recipients for every encrypted file in this repo. Committed: public-key material.' \
-		'# First match wins — narrow project rule stays above the catch-all.' \
-		'creation_rules:' \
-		'  # Project secrets: you and CI, so deploy.yml can decrypt them onto the box.' \
-		'  - path_regex: ^projects/.*\.enc(\.env)?$$' \
-		'    age: >-' \
-		"      $$mine," \
-		"      $$cipub" \
-		'  # Everything else (terraform, platform stacks) is laptop-only.' \
-		'  - path_regex: \.enc(\.env)?$$' \
-		"    age: $$mine" > .sops.yaml; \
-	echo "==> rewrote .sops.yaml; CI recipient is $$cipub"; \
-	for f in projects/*/secrets.enc.env projects/*/*.enc; do \
-		[ -f "$$f" ] || continue; \
-		sops updatekeys -y "$$f" && echo "==> re-encrypted $$f to both recipients"; \
-	done; \
-	echo ""; \
-	echo "CI private key written to $$tmp (0600). It is not in git and not in"; \
-	echo "your scrollback. Set it as the repo secret on every repo that deploys:"; \
-	echo ""; \
-	echo "  grep -v '^#' $$tmp | gh secret set SOPS_AGE_KEY --repo <owner>/<repo>"; \
-	echo ""; \
-	echo "Then save it to your password manager and delete the copy:"; \
-	echo ""; \
-	echo "  shred -u $$tmp"; \
-	echo ""
 
 # Opens $EDITOR on the decrypted content and re-encrypts on save; creates the file if new.
 secrets:
@@ -159,67 +99,26 @@ destroy:
 	$(TFENV) '$(TF) destroy'
 
 ip:
-	@echo $(HUB_IP)
+	@$(TFENV) '$(TF) output -raw server_ipv4'; echo
+
+# --------------------------------------------------------------- on the box
 
 ssh:
-	@$(SSH)
-
-# -------------------------------------------------------------------- platform
-
-# Decrypts to a throwaway staging copy on your laptop; the box never holds a key.
-# `set -e` aborts before rsync on a bad decrypt. --delete only touches /srv/platform.
-# backup.service runs as root (it needs root to read other containers' data dirs),
-# so pg-dumps/ and last-success land root-owned; deploy can't delete those, so they're
-# excluded here rather than transferred and pruned.
-sync:
-	@test -n "$(HUB_IP)" || { echo "no server_ipv4 output — run 'make apply' first"; exit 1; }
-	@set -e; \
-	stage=$$(mktemp -d); trap 'rm -rf "$$stage"' EXIT; \
-	rsync -a --exclude '*.enc' --exclude '*.enc.env' --exclude '*.example' stacks/ "$$stage/"; \
-	for src in stacks/*/secrets.enc.env stacks/*/*.enc; do \
-		[ -f "$$src" ] || continue; \
-		stack=$$(basename "$$(dirname "$$src")"); base=$$(basename "$$src"); \
-		case "$$base" in \
-			secrets.enc.env) out=".env" ;; \
-			*)               out="$${base%.enc}" ;; \
-		esac; \
-		sops -d "$$src" > "$$stage/$$stack/$$out"; \
-		chmod 0600 "$$stage/$$stack/$$out"; \
-	done; \
-	rsync -az --delete --exclude 'backup/pg-dumps' --exclude 'backup/last-success' "$$stage/" deploy@$(HUB_IP):/srv/platform/
-
-up: sync
-	@$(SSH) 'set -e; for f in /srv/platform/*/compose.yml; do \
-		echo "==> $$f"; docker compose -f "$$f" up -d --remove-orphans; \
-	done'
-
-platform: up
+	@ssh $(BOX)
 
 ps:
-	@$(SSH) 'docker ps --format "table {{.Names}}\t{{.Status}}\t{{.Image}}"'
+	@ssh $(BOX) 'docker ps --format "table {{.Names}}\t{{.Status}}\t{{.Image}}"'
 
 logs:
-	@$(SSH) 'docker logs -f --tail 100 platform-traefik-1'
+	@ssh $(BOX) 'docker logs -f --tail 100 platform-traefik-1'
 
-# ----------------------------------------------------------------- housekeeping
-
-# Weekly cleanup runs on its own via docker-prune.timer; these are for checking it.
+# The weekly cleanup runs on its own (docker-cleanup.timer); these are for checking it.
 disk:
-	@$(SSH) 'df -h /; echo; docker system df; echo; \
-		systemctl list-timers docker-prune.timer --no-pager'
+	@ssh $(BOX) 'df -h /; echo; docker system df; echo; \
+		systemctl list-timers docker-cleanup.timer --no-pager'
 
 prune:
-	@$(SSH) '/usr/local/bin/docker-prune'
-
-# ------------------------------------------------------------------ provisioning
-
-# Changes to an *existing* box (packages, systemd units) without touching cloud-init.
-# Runs as root, since `deploy` has no sudo. Idempotent.
-provision:
-	@test -n "$(HUB_IP)" || { echo "no server_ipv4 output — run 'make apply' first"; exit 1; }
-	rsync -az ops/systemd/ root@$(HUB_IP):/etc/systemd/system/
-	rsync -az ops/provision.sh root@$(HUB_IP):/root/provision.sh
-	@$(ROOT_SSH) 'chmod +x /root/provision.sh && /root/provision.sh'
+	@ssh $(BOX) 'systemctl start docker-cleanup.service'
 
 
 # --------------------------------------------------------------------- nixos
