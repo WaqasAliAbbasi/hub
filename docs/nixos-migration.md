@@ -224,7 +224,7 @@ can decrypt the hub key and platform secrets on first boot. Then, in order:
 - [x] Nix runs in a container, so nothing is installed on the Mac: `bin/nix <args>` (Docker,
       `nixos/nix`, x86_64 like the box, store cached in the `hub-nix` volume). It can build
       the whole system, not just evaluate it.
-- [ ] Install the Renovate app on hub; add `.github/renovate.json5` (nix manager on, weekly
+- [x] Install the Renovate app on hub; add `.github/renovate.json5` (nix manager on, weekly
       lock maintenance, **no automerge** until after cutover).
 - [x] CI's key restored to `~/.ssh/hub_ci` (0600), checked against `ops/provision.sh`; box
       host key added to `~/.ssh/known_hosts` from the pin in `deploy.yml`.
@@ -263,7 +263,7 @@ can decrypt the hub key and platform secrets on first boot. Then, in order:
       `docker`. Checked by reading back the generated files (jail.local, journald.conf,
       daemon.json, sshd settings, timers, firewall), and the whole system builds with
       `bin/nix build` (2026-11-27, 2m42s cold).
-- [ ] `system.stateVersion` = the release the box is first installed with (set to 26.05; if
+- [x] `system.stateVersion` = the release the box is first installed with (set to 26.05; if
       the install happens on 26.11, change it before installing). Never change it after.
 - [x] CI: `.github/workflows/nixos.yml` builds the whole system on every PR. First run passed
       on 2026-11-27 (`cc3eb8d`), building the identical derivation as the local build.
@@ -425,7 +425,7 @@ serves; the CI path (opkssh, sudo, forced command) is its own item below.
 - [x] Refused, live: `privileged: true`, a `/` bind mount, the `socket-proxy` network,
       `ports:`, a route for `studentbase.app`. Each with its reason; woodshed kept
       serving the same container and its `compose.yml` was put back.
-- [ ] Refused: life's identity deploying as `studentbase` (needs the CI path).
+- [x] Refused: life's identity deploying as `studentbase` (needs the CI path).
 - [x] The CI path: a real `deploy.yml` run. Woodshed (`8d0d4c7`) and life (`4b321ae`)
       deployed through it: the printed `sub` matched the door, opkssh logged in,
       `ForceCommand` and the sudo rule held, and `/health` reported the commit.
@@ -469,10 +469,10 @@ since, and turn backups back the other way.
       every `.sops.yaml` (done 2026-11-28).
 - [x] Delete `~/hub-ci-keys` (if present) and the old CI key from the password manager
       (done 2026-11-28).
-- [ ] Renovate: automerge weekly `flake.lock` updates once CI's build passes.
+- [x] Renovate: automerge weekly `flake.lock` updates once CI's build passes.
 - [x] Rewrite `README.md`, `docs/disaster-recovery.md` and `docs/new-project.md` for the
       new world (2026-11-28).
-- [ ] The door takes `hub.yml` and writes compose and routes itself (2026-11-28; see
+- [x] The door takes `hub.yml` and writes compose and routes itself (2026-11-28; see
       *The deploy door*). Rollout, in order: commit each app's `hub.yml` (its
       `hosts/hub/door/testdata/<app>.yml`) and drop any `compose-path:` from its
       deploy workflow; merge hub; then deploy every app once, straight away. Until an
