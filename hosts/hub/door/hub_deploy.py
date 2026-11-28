@@ -879,10 +879,44 @@ def restore_postgres(cfg, app, manifest, env):
         log(f"{app}/{service}: restored from its dump")
 
 
+# Where stacks/backup/run.sh leaves a consistent copy (`VACUUM INTO`) of every
+# SQLite database under /srv/*/data, at the same path below it.
+SQLITE_COPIES = "platform/backup/sqlite"
+
+
+def restore_sqlite(cfg, app):
+    """Put each SQLite database's consistent copy in place of the one restic
+    copied live (with its -wal, possibly from another moment), keeping the
+    database's owner and mode. The app isn't running yet."""
+    data = os.path.join(cfg["srv"], app, "data")
+    copies = os.path.join(cfg["srv"], SQLITE_COPIES, app, "data")
+    for root, _dirs, files in os.walk(copies):
+        for name in sorted(files):
+            src = os.path.join(root, name)
+            dest = os.path.join(data, os.path.relpath(src, copies))
+            # Nothing under ./data may lead elsewhere: an app writes there.
+            if os.path.realpath(os.path.dirname(dest)) != os.path.dirname(dest) or not os.path.isfile(dest) \
+                    or os.path.islink(dest):
+                log(f"{app}: {dest} isn't a plain file in the snapshot; leaving its copy unused")
+                continue
+            st = os.lstat(dest)
+            tmp = dest + ".hub-restore"
+            shutil.copyfile(src, tmp)
+            os.chown(tmp, st.st_uid, st.st_gid)
+            os.chmod(tmp, st.st_mode & 0o7777)
+            # The live -wal first: left beside the copy, SQLite would replay it into it.
+            for suffix in ("-wal", "-shm", "-journal"):
+                if os.path.lexists(dest + suffix):
+                    os.remove(dest + suffix)
+            os.replace(tmp, dest)
+            log(f"{app}: {os.path.relpath(dest, data)} restored from its consistent copy")
+
+
 def restore(cfg):
     """A fresh box's first boot: bring back every registered app's data and
-    .release from restic, and its Postgres from the dump in the same snapshot.
-    Refuses to restore over data that is already there."""
+    .release from restic, its SQLite databases from their consistent copies, and
+    its Postgres from the dump, all from the same snapshot. Refuses to restore
+    over data that is already there."""
     marker = os.path.join(cfg["srv"], ".restored")
     if os.path.exists(marker):
         log("already restored")
@@ -904,10 +938,12 @@ def restore(cfg):
             raise Refused(f"{data} already has data; not restoring over it")
     for app, snap in sorted(picks.items()):
         log(f"restoring {app} from snapshot {snap['short_id']} ({snap['time']})")
-        includes = [arg for path in ("data", ".release")
-                    for arg in ("--include", os.path.join(cfg["srv"], app, path))]
+        paths = [os.path.join(cfg["srv"], app, p) for p in ("data", ".release")]
+        paths.append(os.path.join(cfg["srv"], SQLITE_COPIES, app))  # absent from older snapshots
+        includes = [arg for path in paths for arg in ("--include", path)]
         # As root, restic restores numeric owners: container data keeps its uid.
         subprocess.run([restic, "restore", snap["id"], "--target", "/", *includes], env=env, check=True)
+        restore_sqlite(cfg, app)
         manifest_path = os.path.join(cfg["srv"], app, ".release", "hub.yml")
         if not os.path.isfile(manifest_path):
             continue  # no kept release from the current door, so nothing says which service is Postgres

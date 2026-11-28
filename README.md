@@ -175,8 +175,10 @@ On the box, sops-nix decrypts its secrets into `/run/secrets`, which is in memor
 
 ## Backups
 
-`restic` runs hourly against every `/srv/*/data` and `/srv/*/.release`, plus a
-`pg_dumpall` of any running Postgres first. One snapshot holds the whole box at one
+`restic` runs hourly against every `/srv/*/data` and `/srv/*/.release`. Databases are
+copied consistently first, since restic reading a file mid-write can tear it: a
+`pg_dumpall` of any running Postgres, and a `VACUUM INTO` copy of every SQLite database
+under `/srv/*/data` (found by its header, so a new app needs nothing). One snapshot holds the whole box at one
 moment. Retention is 24 hourly / 7 daily / 4 weekly / 3 monthly, applied daily and
 grouped by tag so adding an app doesn't fork the group. The scoped `hub-backup` Spaces
 key is separate from the one authenticating Terraform's state backend.
@@ -185,8 +187,8 @@ Neither backups nor the restore marker exists on a box that hasn't been restored
 so an empty fresh box never becomes the newest snapshot.
 
 A fresh box restores itself in order: platform stacks start, `hub-restore` restores each
-app's data and `.release` from the newest snapshot that has it (each Postgres from its
-`pg_dumpall` in that snapshot), then `hub-redeploy`
+app's data and `.release` from the newest snapshot that has it (its databases from their
+consistent copies in that snapshot), then `hub-redeploy`
 deploys every kept release through the door, policy check included. No clicks. Manual
 restore is in `docs/disaster-recovery.md`.
 

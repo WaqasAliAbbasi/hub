@@ -1,8 +1,9 @@
 #!/bin/sh
-# Backups of every /srv/<project>/data to Spaces via restic, plus a logical
-# pg_dump of any running Postgres first (a live data directory risks a torn restore),
-# and each project's .release: what a fresh NixOS box redeploys from (its secrets
-# still encrypted).
+# Backups of every /srv/<project>/data to Spaces via restic, and each project's
+# .release: what a fresh NixOS box redeploys from (its secrets still encrypted).
+# Databases are copied consistently first, since restic reading files that are being
+# written can tear them: a pg_dumpall of any running Postgres, and a `VACUUM INTO` copy
+# of every SQLite database under /srv/*/data. hub-restore restores from those.
 #
 #   run.sh          back up, then apply retention: the old box's nightly unit
 #   run.sh backup   back up only: the NixOS box, hourly
@@ -38,15 +39,67 @@ backup() {
     esac
   done
 
+  sqlite_failed=0
+  sqlite_copies
+
   # One snapshot of everything, so "the latest snapshot" is the whole box at one
   # moment. Only directories that exist: restic fails on a missing source.
   set --
-  for dir in /srv/*/data /srv/*/.release /srv/platform/backup/pg-dumps; do
+  for dir in /srv/*/data /srv/*/.release /srv/platform/backup/pg-dumps /srv/platform/backup/sqlite; do
     if [ -d "$dir" ]; then set -- "$@" "$dir"; fi
   done
   restic backup "$lock" --tag hub "$@"
 
   date -u +%Y-%m-%dT%H:%M:%SZ > /srv/platform/backup/last-success
+  if [ "$sqlite_failed" -ne 0 ]; then
+    echo "backed up, but $sqlite_failed SQLite database(s) only as their live files" >&2
+    exit 1
+  fi
+}
+
+# A consistent copy of every SQLite database under /srv/*/data, at the same path
+# under /srv/platform/backup/sqlite (so /srv/life/data/life.db is copied to
+# sqlite/life/data/life.db). Found by the file's header, so a new app needs nothing.
+# Rebuilt each run, so a deleted database's copy goes with it.
+sqlite_copies() {
+  out=/srv/platform/backup/sqlite
+  rm -rf "$out.new" /srv/platform/.sqlite-copy.*
+  mkdir -m 0700 "$out.new"
+  find /srv/*/data -xdev -type f -size +99c \
+    ! -name '*-wal' ! -name '*-shm' ! -name '*-journal' 2>/dev/null |
+  while IFS= read -r db; do
+    [ "$(head -c 15 "$db")" = "SQLite format 3" ] || continue
+    rel=${db#/srv/}
+    owner=$(stat -c %u:%g "$db")
+    # As the database's owner: if sqlite3 has to create its -wal or -shm, they must
+    # stay the app's, not root's. It writes into a directory of its own, under
+    # /srv/platform (traversable, unlike backup/), and the copy is moved from there.
+    # VACUUM INTO, not .backup: it reads one snapshot in one transaction, while
+    # .backup starts over whenever the app writes, and on a busy database never ends.
+    stage=$(mktemp -d /srv/platform/.sqlite-copy.XXXXXX)
+    chown "$owner" "$stage"
+    if timeout 600 setpriv --reuid="${owner%:*}" --regid="${owner#*:}" --clear-groups \
+         sqlite3 -bail -cmd ".timeout 60000" "$db" "VACUUM INTO '$stage/copy'" < /dev/null &&
+       [ "$(sqlite3 "$stage/copy" 'pragma quick_check' < /dev/null)" = ok ] &&
+       # VACUUM INTO always writes a rollback-journal database; a WAL one (header
+       # byte 18 is 2) is restored as WAL, as it was.
+       { [ "$(od -An -tu1 -j18 -N1 "$db" | tr -d ' ')" != 2 ] ||
+         [ "$(sqlite3 "$stage/copy" 'pragma journal_mode=wal' < /dev/null)" = wal ]; }; then
+      mkdir -p "$out.new/$(dirname "$rel")"
+      mv "$stage/copy" "$out.new/$rel"
+    else
+      echo "couldn't copy $db consistently; the snapshot has only its live files" >&2
+      echo x >> "$out.new/.failed"
+    fi
+    rm -rf "$stage"
+  done
+  # The loop runs in a subshell (the pipe), so failures are counted in a file.
+  if [ -f "$out.new/.failed" ]; then
+    sqlite_failed=$(wc -l < "$out.new/.failed")
+    rm "$out.new/.failed"
+  fi
+  rm -rf "$out"
+  mv "$out.new" "$out"
 }
 
 prune() {

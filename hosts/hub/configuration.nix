@@ -49,6 +49,8 @@ let
     path = [
       pkgs.restic
       docker
+      pkgs.sqlite # VACUUM INTO: each SQLite database's consistent copy
+      pkgs.util-linux # setpriv: copying it as its owner
     ];
     environment = {
       HOME = "/root";
@@ -255,9 +257,9 @@ in
 
   # ---------------------------------------------------------------- housekeeping
 
-  # Hourly restic backup of every /srv/*/data and /srv/*/.release, plus a pg_dumpall
-  # of any running Postgres first, and retention applied daily. The script is shared
-  # with the Ubuntu box (which runs both nightly); credentials come from sops-nix.
+  # Hourly restic backup of every /srv/*/data and /srv/*/.release, with consistent
+  # copies of each database first (a pg_dumpall of any running Postgres, VACUUM INTO
+  # of each SQLite file), and retention applied daily. Credentials come from sops-nix.
   #
   # Neither runs on a box that hasn't been restored yet (hub-restore, in door/): an
   # empty fresh box must never become the newest snapshot.

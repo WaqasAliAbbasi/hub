@@ -9,6 +9,7 @@ accepts and reads as intended. Every refusal is one mutation of them that must f
 import json
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -496,6 +497,58 @@ class PostgresDump(unittest.TestCase):
     def test_quoted_role(self):
         dump = [b'CREATE ROLE "App";\n', b"CREATE ROLE app;\n"]
         self.assertEqual(list(hd.without_bootstrap_role(dump, "App")), [b"CREATE ROLE app;\n"])
+
+
+class SqliteRestore(unittest.TestCase):
+    def setUp(self):
+        self.srv = os.path.realpath(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.srv)
+        self.cfg = {"srv": self.srv}
+        self.data = os.path.join(self.srv, "life", "data")
+        self.copies = os.path.join(self.srv, hd.SQLITE_COPIES, "life", "data")
+        os.makedirs(os.path.join(self.data, "sub"))
+        os.makedirs(os.path.join(self.copies, "sub"))
+
+    def write(self, path, content, mode=0o644):
+        with open(path, "w") as f:
+            f.write(content)
+        os.chmod(path, mode)
+
+    def read(self, path):
+        with open(path) as f:
+            return f.read()
+
+    def test_copy_replaces_the_live_files(self):
+        db = os.path.join(self.data, "sub", "life.db")
+        self.write(db, "torn", 0o640)
+        self.write(db + "-wal", "wal")
+        self.write(db + "-shm", "shm")
+        self.write(os.path.join(self.copies, "sub", "life.db"), "consistent")
+        hd.restore_sqlite(self.cfg, "life")
+        self.assertEqual(self.read(db), "consistent")
+        self.assertEqual(os.stat(db).st_mode & 0o7777, 0o640)
+        self.assertFalse(os.path.lexists(db + "-wal"))
+        self.assertFalse(os.path.lexists(db + "-shm"))
+        self.assertEqual(sorted(os.listdir(os.path.join(self.data, "sub"))), ["life.db"])
+
+    def test_never_through_a_symlink(self):
+        outside = os.path.join(self.srv, "outside")
+        os.makedirs(outside)
+        self.write(os.path.join(outside, "x.db"), "victim")
+        os.symlink(os.path.join(outside, "x.db"), os.path.join(self.data, "x.db"))
+        os.symlink(outside, os.path.join(self.data, "link"))
+        os.makedirs(os.path.join(self.copies, "link"))
+        self.write(os.path.join(self.copies, "x.db"), "copy")
+        self.write(os.path.join(self.copies, "link", "x.db"), "copy")
+        hd.restore_sqlite(self.cfg, "life")
+        self.assertEqual(self.read(os.path.join(outside, "x.db")), "victim")
+        self.assertEqual(os.listdir(outside), ["x.db"])
+
+    def test_no_copies_in_an_older_snapshot(self):
+        shutil.rmtree(os.path.join(self.srv, "platform"))
+        self.write(os.path.join(self.data, "life.db"), "as copied")
+        hd.restore_sqlite(self.cfg, "life")
+        self.assertEqual(self.read(os.path.join(self.data, "life.db")), "as copied")
 
 
 class Retire(unittest.TestCase):

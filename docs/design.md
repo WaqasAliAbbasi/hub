@@ -79,7 +79,9 @@ sops-nix decrypts the hub key and platform secrets on first boot. Then, in order
 1. Platform stacks start.
 2. `hub-restore` (once, until `/srv/.restored` exists): for each app in `apps.nix`, the
    newest snapshot holding its data, restoring `/srv/<app>/data` and `.release`. Each
-   Postgres is then rebuilt from the `pg_dumpall` in that same snapshot, not from the
+   SQLite database is replaced by its `VACUUM INTO` copy from that snapshot (restic
+   copies a database and its `-wal` one after the other, so the live pair can be from
+   different moments, and malformed). Each Postgres is rebuilt from the `pg_dumpall` in that same snapshot, not from the
    data directory restic copied while it ran. If loading the dump fails, the copied
    directory is kept instead. It refuses to restore over data that's already there.
 3. `hub-redeploy` (once, `/srv/.redeployed`) deploys every kept release through the door,
@@ -128,10 +130,6 @@ newest snapshot.
 
 ## Open
 
-- **SQLite backups can tear.** restic copies `life.db` and its `-wal` one after the other
-  while the app writes, so a snapshot can hold the two from different moments. Restores
-  so far have passed `integrity_check`, but that's luck. Likely fix, as for Postgres:
-  `sqlite3 .backup` of each app database into the snapshot first.
 - **Your age key in the Secure Enclave** (optional). `age-plugin-se` would keep it in the
   Mac's security chip behind Touch ID, with the current key as a break-glass copy in the
   password manager. Check that sops loads age plugins first.
