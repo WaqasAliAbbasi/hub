@@ -62,7 +62,7 @@ on:
 jobs:
   deploy:
     runs-on: ubuntu-latest
-    # Created in each calling repo, deployable from `main` only. The NixOS box's door
+    # Created in each calling repo, deployable from `main` only. The next box's door
     # trusts exactly this: GitHub's OIDC token says `repo:<caller>:environment:production`.
     environment: production
     steps:

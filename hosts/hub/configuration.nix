@@ -15,7 +15,13 @@ let
   # Hetzner routes a /64 to the server but doesn't announce it, so IPv6 is configured
   # statically. Filled in during Phase 3 from the Primary IP Terraform creates, which
   # outlives any one server. null means IPv4 only.
-  ipv6Address = null; # e.g. "2a01:4f8:c0c:1234::1/64"
+  ipv6Address = "2a01:4f8:c015:1d73::1/64"; # the Primary IP hub-v6 (terraform/hub-next.tf)
+
+  # Off until cutover (docs/nixos-migration.md, Phase 5). The old box backs up into
+  # the same restic repository under the same name, and its recovery steps restore
+  # the newest snapshot: a rehearsal box writing there would put rehearsal data in
+  # line to be restored over production. The first-boot restore only reads.
+  backups = false;
 
   # Targeted prunes, not `docker system prune`: that also removes unused networks, and
   # `edge` is `external` in every stack, so losing it while a stack is down strands it.
@@ -67,7 +73,7 @@ in
 
   # The release this box was first installed with. It pins on-disk formats of stateful
   # services, not the package versions: never change it, not even on a release upgrade.
-  system.stateVersion = "26.05";
+  system.stateVersion = "26.11";
 
   # ------------------------------------------------------------------ boot and network
 
@@ -162,6 +168,7 @@ in
   users.users.systemd-oom.uid = 162;
   users.groups.systemd-oom.gid = 162;
   users.groups.systemd-coredump.gid = 163;
+  users.groups.fail2ban.gid = 164; # new in 26.11
   assertions =
     let
       reserved = [
@@ -253,6 +260,7 @@ in
   systemd.services.backup = backupUnit "backup" "Hourly restic backup of /srv/*/data and /srv/*/.release to Spaces";
   systemd.services.backup-prune = backupUnit "prune" "Daily restic retention (forget --prune) on the backups in Spaces";
   systemd.timers.backup = {
+    enable = backups;
     wantedBy = [ "timers.target" ];
     timerConfig = {
       OnCalendar = "hourly";
@@ -261,6 +269,7 @@ in
     };
   };
   systemd.timers.backup-prune = {
+    enable = backups;
     wantedBy = [ "timers.target" ];
     timerConfig = {
       OnCalendar = "*-*-* 04:30:00";
@@ -291,10 +300,10 @@ in
   };
 
   # journald defaults to 10% of the disk; cap it well below that.
-  services.journald.extraConfig = ''
-    SystemMaxUse=500M
-    MaxRetentionSec=1month
-  '';
+  services.journald.settings.Journal = {
+    SystemMaxUse = "500M";
+    MaxRetentionSec = "1month";
+  };
 
   nix.settings.experimental-features = [
     "nix-command"
