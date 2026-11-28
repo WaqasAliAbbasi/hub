@@ -93,7 +93,15 @@ in
   networking.hostName = "hub";
   networking.useNetworkd = true;
   networking.useDHCP = false; # the one interface is configured explicitly below
-  services.resolved.enable = true;
+  services.resolved = {
+    enable = true;
+    # Both default on, listening on every interface (the Docker bridges included) for
+    # local-network name lookups a lone cloud server never makes.
+    settings.Resolve = {
+      LLMNR = false;
+      MulticastDNS = false;
+    };
+  };
   systemd.network.networks."10-wan" = {
     matchConfig.Name = "en*";
     networkConfig.DHCP = "ipv4";
@@ -107,6 +115,21 @@ in
     80
     443
   ];
+
+  # The box routes for Docker, so it's a router to the kernel: it would take ICMP
+  # redirects rewriting its routes, and send them. It has one uplink and nothing to
+  # redirect anyone to.
+  boot.kernel.sysctl = {
+    "net.ipv4.conf.all.accept_redirects" = 0;
+    "net.ipv4.conf.default.accept_redirects" = 0;
+    "net.ipv4.conf.all.send_redirects" = 0;
+    "net.ipv4.conf.default.send_redirects" = 0;
+    "net.ipv6.conf.all.accept_redirects" = 0;
+    "net.ipv6.conf.default.accept_redirects" = 0;
+  };
+
+  # /tmp is on the root disk; start each boot with it empty.
+  boot.tmp.cleanOnBoot = true;
 
   time.timeZone = "UTC";
 
@@ -350,6 +373,9 @@ in
     "nix-command"
     "flakes"
   ];
+  # Only root uses Nix here (comin runs as root). The app logins can only run their
+  # forced command anyway; this keeps them off the daemon too.
+  nix.settings.allowed-users = [ "root" ];
   nix.gc = {
     automatic = true;
     dates = "weekly";
@@ -357,7 +383,12 @@ in
   };
   nix.optimise.automatic = true;
 
-  # restic for hand restores (docs/disaster-recovery.md), rsync for the cutover copy.
+  # Nothing installed that isn't asked for: NixOS adds perl, rsync and strace by
+  # default, and man pages for everything.
+  environment.defaultPackages = [ ];
+  documentation.enable = false;
+
+  # restic for hand restores (docs/disaster-recovery.md), rsync for copying data by hand.
   environment.systemPackages = [
     docker-prune
     pkgs.restic
