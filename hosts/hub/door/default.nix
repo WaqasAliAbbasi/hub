@@ -258,14 +258,21 @@ in
     '';
   };
 
-  # A fresh box rebuilds itself (docs/nixos-migration.md, "Deleting the box"): data
+  # A fresh box rebuilds itself (docs/design.md, "A fresh box"): data
   # from restic, then every app's kept release through the door. Each runs once,
   # leaving a marker in /srv; if one fails, the next boot carries on from there.
   systemd.services.hub-restore = {
     description = "Restore every app's data from restic (a fresh box, once)";
     wantedBy = [ "multi-user.target" ];
-    wants = [ "network-online.target" ];
-    after = [ "network-online.target" ];
+    # Docker: each Postgres is rebuilt from its dump in a throwaway container.
+    wants = [
+      "network-online.target"
+      "docker.service"
+    ];
+    after = [
+      "network-online.target"
+      "docker.service"
+    ];
     unitConfig.ConditionPathExists = "!/srv/.restored";
     serviceConfig = {
       Type = "oneshot";

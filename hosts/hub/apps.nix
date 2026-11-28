@@ -1,4 +1,4 @@
-# The apps the deploy door lets in (docs/nixos-migration.md, "The deploy door").
+# The apps the deploy door lets in (docs/design.md, "The deploy door").
 # Registering one is an entry here. It gets a login named after it that only its
 # repo's `production` environment can use (GitHub vouches for that, via opkssh),
 # and that login can only run `hub-deploy <name>`.

@@ -82,8 +82,9 @@ Then first boot does the rest, in order, with no clicks:
 
 1. Platform stacks (Traefik, Dozzle) start.
 2. `hub-restore` runs if `/srv/.restored` doesn't exist: for each app in `apps.nix`, it
-   restores `/srv/<app>/data` and `.release` from the newest snapshot that holds them. It
-   refuses to restore over data already there.
+   restores `/srv/<app>/data` and `.release` from the newest snapshot that holds them,
+   then rebuilds each Postgres from the `pg_dumpall` in that snapshot (keeping the copied
+   data directory if the dump won't load). It refuses to restore over data already there.
 3. `hub-redeploy` runs (once, `/srv/.redeployed`): every kept release is deployed through
    the door, policy check included.
 
@@ -117,8 +118,10 @@ restic restore latest --target /                  # or a specific snapshot id
 ```
 
 Restored as root, so `/srv/<app>/data` keeps its numeric owner (uid 1000 for app data,
-33 for FreshRSS, 999 for Postgres). Then redeploy through the door, or remove the markers
-and let the units retry:
+33 for FreshRSS, 999 for Postgres). A hand restore takes Postgres's data directory as
+restic copied it, live; the consistent copy is its dump, at
+`/srv/platform/backup/pg-dumps/<app>-postgres-1/dump.sql`, which `hub-restore` loads for
+you. Then redeploy through the door, or remove the markers and let the units retry:
 
 ```sh
 rm -f /srv/.restored /srv/.redeployed

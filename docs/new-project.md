@@ -209,9 +209,6 @@ each service with `secrets: true` gets it as its environment. CI never sees plai
 and holds no decryption key. It's only ever the containers' environment: compose
 doesn't read it for its own settings.
 
-If you're migrating an old app, delete its `HUB_SSH_HOST`, `HUB_SSH_KEY` and
-`SOPS_AGE_KEY` repo secrets; none are used any more.
-
 ## 5. Pre-deploy step (schema migrations, mostly)
 
 A service the door runs **to completion** between pulling and `up -d`. A non-zero exit

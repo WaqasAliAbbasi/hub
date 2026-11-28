@@ -1,4 +1,4 @@
-# The hub box on NixOS (docs/nixos-migration.md). Declares the OS that comin keeps
+# The hub box on NixOS (docs/design.md). Declares the OS that comin keeps
 # applied from this repo: users, sshd, Docker, the platform stacks, the deploy door,
 # backups, and comin itself.
 {

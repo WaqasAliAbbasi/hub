@@ -1,6 +1,6 @@
 name: deploy
 
-# Ships an app onto the hub box through its deploy door (docs/nixos-migration.md,
+# Ships an app onto the hub box through its deploy door (docs/design.md,
 # "The deploy door"). Called from each app's repo; see docs/new-project.md.
 #
 # No SSH key, no age key, no GHCR login on the box: GitHub's OIDC token says which
