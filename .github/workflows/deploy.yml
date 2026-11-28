@@ -1,14 +1,18 @@
 name: deploy
 
-# Reusable workflow for shipping a project onto the hub box — see docs/new-project.md
-# for the calling side. compose.yml must reference its image as
-# `ghcr.io/<repo>:${IMAGE_TAG}`; this substitutes IMAGE_TAG with the git SHA, so a
-# rollback is just re-running an old workflow run.
+# Ships an app onto the hub box through its deploy door (docs/nixos-migration.md,
+# "The deploy door"). Called from each app's repo; see docs/new-project.md.
+#
+# No SSH key, no age key, no GHCR login on the box: GitHub's OIDC token says which
+# repo (and environment) this is, and opkssh turns it into an SSH certificate the box
+# accepts for that app's login alone. The secrets travel still encrypted; the box
+# decrypts them with the hub key, and pulls with its own read-only token. The caller
+# grants `id-token: write`.
 on:
   workflow_call:
     inputs:
       project:
-        description: "Directory name under /srv on the box, and the compose project name"
+        description: "The app's name in hub's hosts/hub/apps.nix: its login on the box, and /srv/<project>"
         required: true
         type: string
       compose-path:
@@ -17,66 +21,57 @@ on:
         type: string
         default: compose.yml
       host:
-        description: "Hostname the app serves (e.g. rss.waqasali.dev), used for the post-deploy healthcheck"
+        description: "Hostname the app serves (e.g. life.waqasali.dev), for the post-deploy check"
         required: true
         type: string
       health-path:
-        description: "Path to probe after deploying. Use a real health endpoint — many apps 404 on / even when perfectly healthy."
+        description: "Path that returns JSON with the image's commit as `sha` (see the apps' /health). For a build: false project, only its status is checked."
         required: false
         type: string
-        default: /
+        default: /health
       expect-status:
-        description: "Shell glob the HTTP status must match. Default is any 2xx/3xx; set e.g. 401 for an endpoint that is meant to reject unauthenticated probes."
+        description: "For build: false only: shell glob the status must match"
         required: false
         type: string
         default: "[23][0-9][0-9]"
       build:
-        description: "Build and push an image from this repo. Set false for a compose file that only references pre-built images (e.g. an upstream project like FreshRSS)."
+        description: "Build and push an image from this repo. false for a compose file of pre-built images (e.g. FreshRSS)."
         required: false
         type: boolean
         default: true
       secrets-path:
-        description: "Path to a sops-encrypted env file in the calling repo. Decrypted to /srv/<project>/.env if SOPS_AGE_KEY is supplied. Skipped when the file does not exist."
+        description: "sops-encrypted env file in the calling repo, sent as is (the box decrypts it). Skipped when it doesn't exist."
         required: false
         type: string
         default: secrets.enc.env
-      pre-deploy-service:
-        description: "Compose service run to completion between `pull` and `up -d` — a schema migration, typically. It runs while the previous release is still serving, and a non-zero exit aborts the deploy before anything is restarted. Put it behind a compose `profiles:` entry so `up -d` never starts it. Empty (the default) skips the step."
-        required: false
-        type: string
-        default: ""
       pre-deploy-target:
-        description: "Dockerfile stage to build as a second image for pre-deploy-service, pushed as `<image>:sha-<sha>-<target>` and substituted into compose.yml as ${PRE_DEPLOY_IMAGE_TAG}. For tooling that must not ship in the image that serves traffic. Leave empty for a pre-deploy service that reuses the app image (${IMAGE_TAG}) with a `command:` of its own."
+        description: "Dockerfile stage to build as a second image, `<image>:sha-<sha>-<target>`, substituted as ${PRE_DEPLOY_IMAGE_TAG}. Which service runs it before `up -d` is set in hub's apps.nix (preDeploy), not here."
         required: false
         type: string
         default: ""
-    secrets:
-      SSH_HOST:
-        required: true
-      SSH_KEY:
-        required: true
-      SOPS_AGE_KEY:
-        description: "Age private key that can decrypt secrets-path. Only needed by projects that have secrets."
+      ssh-host:
+        description: "The box"
         required: false
+        type: string
+        default: ssh.waqasali.dev
 
 jobs:
   deploy:
     runs-on: ubuntu-latest
-    # Created in each calling repo, deployable from `main` only. The next box's door
-    # trusts exactly this: GitHub's OIDC token says `repo:<caller>:environment:production`.
+    # Created in each calling repo, deployable from `main` only. The box's door trusts
+    # exactly this: the token's `sub` is `repo:<caller>:environment:production`.
     environment: production
+    permissions:
+      contents: read
+      packages: write # push the image
+      id-token: write # the OIDC token opkssh logs in with
     steps:
       - uses: actions/checkout@v7
 
-      # Every other project on the box is `build: false`, so this is the mistake
-      # the next one to need a pre-deploy step will actually make. Nothing would
-      # push the image pre-deploy-target names, and the failure would otherwise
-      # surface minutes later as an opaque "manifest unknown" on the box.
-      - name: Check pre-deploy inputs agree
+      - name: Check inputs
         if: inputs.pre-deploy-target != '' && !inputs.build
         run: |
-          echo "pre-deploy-target is set but build is false — no image would ever be pushed for it." >&2
-          echo "Either set build: true, or drop pre-deploy-target and give the service a command: of its own." >&2
+          echo "pre-deploy-target is set but build is false: no image would be pushed for it." >&2
           exit 1
 
       - name: Log in to GHCR
@@ -87,7 +82,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # GHCR rejects uppercase tags; github.repository preserves repo casing.
+      # GHCR rejects uppercase; github.repository keeps the repo's casing.
       - name: Compute image name
         if: inputs.build
         id: image
@@ -99,9 +94,6 @@ jobs:
         if: inputs.build
         uses: docker/setup-buildx-action@v4
 
-      # GHA cache: no registry storage, nothing to prune by hand. mode=max caches
-      # every intermediate stage, not just the final one, so an unchanged `npm ci`
-      # or `next build` layer actually skips on the next deploy.
       - name: Build and push image
         if: inputs.build
         uses: docker/build-push-action@v7
@@ -109,25 +101,12 @@ jobs:
           context: .
           push: true
           tags: ${{ steps.image.outputs.name }}:sha-${{ github.sha }}
-          # Reported by the app's /health (see its Dockerfile).
+          # Reported by the app's /health (see its Dockerfile); the check below waits for it.
           build-args: GIT_SHA=${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      # The tools that apply a schema change — a CLI, the migration files — are
-      # build-time dependencies, and the image that serves traffic has no
-      # business carrying them or the rights they imply. Whatever stage this
-      # names is almost always one the build above already produced, so with
-      # mode=max above this is a cache hit plus a push.
-      #
-      # The tag suffix is the stage name rather than a fixed string, so the
-      # pushed tag says what it is (`:sha-abc123-migrate`) and a project that
-      # later grows a second one-shot does not collide with the first.
-      #
-      # cache-to writes to its own scope: the default one holds the app image's
-      # layers, and a second mode=max export there would replace that manifest
-      # with only the (much smaller) set this build touched, quietly cold-starting
-      # the next app build.
+      # Same as deploy.yml: its own cache scope, so it doesn't evict the app image's.
       - name: Build and push pre-deploy image
         if: inputs.build && inputs.pre-deploy-target != ''
         uses: docker/build-push-action@v7
@@ -139,119 +118,91 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max,scope=pre-deploy
 
-      - name: Ship compose file and deploy
+      # The release binary, checked against the checksum in the v0.20.0 release's
+      # checksums.txt, rather than the project's `curl | bash` installer.
+      - name: Install opkssh
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/opkssh \
+            https://github.com/openpubkey/opkssh/releases/download/v0.20.0/opkssh-linux-amd64
+          echo "1744460367ec1c79f78bde7398737b44556d167957134666107133d6ccadc846  /tmp/opkssh" | sha256sum -c -
+          install -m 755 /tmp/opkssh /usr/local/bin/opkssh
+
+      # Only the `sub` claim, which is what the box matches (hosts/hub/door): handy
+      # when a login is refused. Never the token itself, which could log in until it
+      # expires.
+      - name: Show the identity the box will see
+        run: |
+          set -euo pipefail
+          token=$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=github" | jq -r .value)
+          payload=$(printf '%s' "$token" | cut -d. -f2 | tr '_-' '/+')
+          while [ $(( ${#payload} % 4 )) -ne 0 ]; do payload="$payload="; done
+          printf '%s' "$payload" | base64 -d | jq -r '"sub: \(.sub)"'
+
+      - name: Deploy through the door
         env:
           IMAGE_TAG: sha-${{ github.sha }}
-          SOPS_AGE_KEY: ${{ secrets.SOPS_AGE_KEY }}
-          SECRETS_PATH: ${{ inputs.secrets-path }}
-          PRE_DEPLOY_SERVICE: ${{ inputs.pre-deploy-service }}
           PRE_DEPLOY_TARGET: ${{ inputs.pre-deploy-target }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_ACTOR: ${{ github.actor }}
+          SECRETS_PATH: ${{ inputs.secrets-path }}
+          COMPOSE_PATH: ${{ inputs.compose-path }}
+          PROJECT: ${{ inputs.project }}
+          SSH_HOST: ${{ inputs.ssh-host }}
         run: |
-          # pipefail matters here: `sops -d ... | ssh ... "cat > .../.env"` would
-          # otherwise exit 0 on a decrypt failure (the ssh half still succeeds on
-          # empty stdin), silently shipping an empty .env instead of failing loud.
           set -euo pipefail
           install -m 700 -d ~/.ssh
-          install -m 600 /dev/stdin ~/.ssh/id_deploy <<< "${{ secrets.SSH_KEY }}"
-          # Pinned host key (public material) — accept-new never verifies anything
-          # on a fresh runner, and secrets get piped over this connection. Regenerate
-          # with `ssh-keyscan -t ed25519 $(make ip)` if the box is ever rebuilt.
-          echo "* ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDkA0BC46gKSRuDv+QLr7GLoBUhKlDJJtEyEoztQJc+W" > ~/.ssh/known_hosts
-          ssh_opts="-o StrictHostKeyChecking=yes -i ~/.ssh/id_deploy"
+          opkssh login github -i ~/.ssh/hub_door
 
-          # GHCR packages pushed with GITHUB_TOKEN default to private, and the box
-          # has no other credential to pull them — log in fresh each time with the
-          # run-scoped token rather than a durable PAT. That token expires with the
-          # run, so a build:false project (relying on anonymous pulls of a public
-          # image) must log back out — otherwise Docker keeps sending the stale
-          # credential and GHCR returns "denied" instead of falling back to anonymous.
-          if [ "${{ inputs.build }}" = "true" ]; then
-            echo "==> logging the box in to ghcr.io to pull the image just pushed"
-            echo "$GH_TOKEN" | ssh $ssh_opts "deploy@${{ secrets.SSH_HOST }}" \
-              "docker login ghcr.io -u '$GH_ACTOR' --password-stdin"
-          else
-            ssh $ssh_opts "deploy@${{ secrets.SSH_HOST }}" "docker logout ghcr.io" || true
-          fi
+          # Pinned: hub's hosts/hub/keys/ssh_host_ed25519_key.pub. The box's host key
+          # is pre-generated and kept in hub, so a rebuilt box has the same one.
+          echo "$SSH_HOST ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDbeyVG0gsnVZHw9dKSuVdwt3eIQiGNC5Vvm2G8qUbW9" \
+            > ~/.ssh/known_hosts
 
-          # Only a project that builds a second image gets a second tag; a
-          # pre-deploy service without pre-deploy-target reuses the app image, so
-          # ${PRE_DEPLOY_IMAGE_TAG} resolves to something real either way.
           if [ -n "$PRE_DEPLOY_TARGET" ]; then
             export PRE_DEPLOY_IMAGE_TAG="$IMAGE_TAG-$PRE_DEPLOY_TARGET"
           else
             export PRE_DEPLOY_IMAGE_TAG="$IMAGE_TAG"
           fi
 
-          envsubst '$IMAGE_TAG $PRE_DEPLOY_IMAGE_TAG' < "${{ inputs.compose-path }}" > /tmp/compose.yml
-
-          # Pre-create `data` as `deploy` — otherwise Docker creates a missing
-          # bind-mount source as root, unwritable by a non-root container.
-          ssh $ssh_opts "deploy@${{ secrets.SSH_HOST }}" \
-            "mkdir -p /srv/${{ inputs.project }}/data"
-          scp $ssh_opts /tmp/compose.yml "deploy@${{ secrets.SSH_HOST }}:/srv/${{ inputs.project }}/compose.yml"
-
-          # Plaintext pipes straight to a 0600 file on the box; never touches the runner's disk.
-          if [ -f "$SECRETS_PATH" ] && [ -n "${SOPS_AGE_KEY:-}" ]; then
-            echo "==> decrypting $SECRETS_PATH to /srv/${{ inputs.project }}/.env"
-            curl -fsSL -o /tmp/sops \
-              https://github.com/getsops/sops/releases/download/v3.13.3/sops-v3.13.3.linux.amd64
-            # This binary is handed the age key and every project secret — verify it
-            # against the checksum from the upstream release before executing.
-            echo "e5bec3346a873ae91d871550f3e698c1aad962aff462a080e40f25fde17fef6b  /tmp/sops" | sha256sum -c -
-            chmod +x /tmp/sops
-            /tmp/sops -d "$SECRETS_PATH" | ssh $ssh_opts "deploy@${{ secrets.SSH_HOST }}" \
-              "umask 077 && cat > /srv/${{ inputs.project }}/.env"
-          elif [ -f "$SECRETS_PATH" ]; then
-            echo "$SECRETS_PATH exists but no SOPS_AGE_KEY was passed to this workflow" >&2
-            exit 1
+          # The bundle hub-deploy reads on stdin: exactly compose.yml and, if there
+          # is one, secrets.enc.env, at the top level of a tar.
+          bundle=$(mktemp -d)
+          # shellcheck disable=SC2016 # envsubst takes the names, unexpanded
+          envsubst '$IMAGE_TAG $PRE_DEPLOY_IMAGE_TAG' < "$COMPOSE_PATH" > "$bundle/compose.yml"
+          files=(compose.yml)
+          if [ -f "$SECRETS_PATH" ]; then
+            cp "$SECRETS_PATH" "$bundle/secrets.enc.env"
+            files+=(secrets.enc.env)
           fi
 
-          # Between `pull` and `up -d`, so this runs on a box that already has
-          # the new image but is still serving from the old container: `&&`
-          # means a non-zero exit stops the deploy right here with production
-          # untouched. `run` enables the service's profile and starts its
-          # depends_on itself, so a `condition: service_healthy` on the database
-          # is honoured. -T because ssh gives it no TTY.
-          pre_deploy_cmd=""
-          if [ -n "$PRE_DEPLOY_SERVICE" ]; then
-            # The profile requirement is load-bearing, not style: `up -d` would
-            # otherwise start this service a second time, concurrently with the
-            # app it just ran for. `config --services` lists exactly what
-            # `up -d` would touch, so absence from it is the check. Enforced
-            # rather than documented because the symptom — a migration that
-            # silently ran twice — is not one you would trace back to here.
-            if ssh $ssh_opts "deploy@${{ secrets.SSH_HOST }}" \
-                 "cd /srv/${{ inputs.project }} && docker compose config --services" \
-                 | grep -qx -- "$PRE_DEPLOY_SERVICE"; then
-              echo "pre-deploy-service '$PRE_DEPLOY_SERVICE' is not behind a compose profile, so 'up -d' would start it too." >&2
-              echo "Add 'profiles: [<name>]' to that service; 'compose run' enables the profile by itself." >&2
-              exit 1
-            fi
-            echo "==> will run '$PRE_DEPLOY_SERVICE' to completion before starting the new containers"
-            pre_deploy_cmd="docker compose run --rm -T $PRE_DEPLOY_SERVICE &&"
-          fi
+          # The login's forced command is `sudo hub-deploy $PROJECT` whatever is
+          # asked for here; its output and exit status come back.
+          tar -C "$bundle" -cf - "${files[@]}" | ssh \
+            -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -i ~/.ssh/hub_door \
+            "$PROJECT@$SSH_HOST"
 
-          ssh $ssh_opts "deploy@${{ secrets.SSH_HOST }}" \
-            "cd /srv/${{ inputs.project }} && docker compose pull && $pre_deploy_cmd docker compose up -d --remove-orphans"
-
-      # Checks that *this app* is serving — Traefik's own 404 for an unrouted host
-      # looks the same as "not 000", so a crash-looping container could pass otherwise.
+      # Waits until the app reports this commit: Traefik answering, or the old
+      # release still serving, isn't the same as the new one being up.
       - name: Verify
         env:
           URL: https://${{ inputs.host }}${{ inputs.health-path }}
+          SHA: ${{ github.sha }}
+          BUILD: ${{ inputs.build }}
           EXPECT: ${{ inputs.expect-status }}
         run: |
           set -eu
-          code=000
-          for i in $(seq 1 20); do
-            code=$(curl -s -o /dev/null -w '%{http_code}' "$URL" || true)
-            case "$code" in
-              $EXPECT) echo "==> $URL responded $code"; exit 0 ;;
-            esac
-            echo "    $URL -> $code, retrying"
+          for _ in $(seq 1 40); do
+            if [ "$BUILD" = "true" ]; then
+              got=$(curl -fsS "$URL" 2>/dev/null | jq -r '.sha // empty' 2>/dev/null || true)
+              if [ "$got" = "$SHA" ]; then echo "==> $URL reports $SHA"; exit 0; fi
+              echo "    $URL reports '${got:-nothing}', waiting for $SHA"
+            else
+              code=$(curl -s -o /dev/null -w '%{http_code}' "$URL" || true)
+              # shellcheck disable=SC2254 # EXPECT is a glob on purpose
+              case "$code" in $EXPECT) echo "==> $URL responded $code"; exit 0 ;; esac
+              echo "    $URL -> $code, retrying"
+            fi
             sleep 3
           done
-          echo "$URL never returned $EXPECT after 60s (last: $code)" >&2
+          echo "$URL never reported the new release after 120s" >&2
           exit 1

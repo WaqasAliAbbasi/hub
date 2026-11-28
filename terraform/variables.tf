@@ -27,12 +27,6 @@ variable "spaces_secret_key" {
   sensitive   = true
 }
 
-variable "ssh_public_key" {
-  description = "SSH public key for the deploy user. Empty falls back to ~/.ssh/id_rsa.pub."
-  type        = string
-  default     = ""
-}
-
 variable "ssh_allowed_ips" {
   description = <<-EOT
     CIDRs permitted to reach port 22. Defaults to open, which is acceptable given

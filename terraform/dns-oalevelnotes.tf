@@ -13,7 +13,7 @@ resource "digitalocean_record" "oalevelnotes_apex" {
   domain = digitalocean_domain.oalevelnotes.id
   type   = "A"
   name   = "@"
-  value  = hcloud_server.hub.ipv4_address
+  value  = local.hub_ipv4
   ttl    = 300
 }
 
@@ -21,7 +21,7 @@ resource "digitalocean_record" "oalevelnotes_apex_v6" {
   domain = digitalocean_domain.oalevelnotes.id
   type   = "AAAA"
   name   = "@"
-  value  = hcloud_server.hub.ipv6_address
+  value  = local.hub_ipv6
   ttl    = 300
 }
 

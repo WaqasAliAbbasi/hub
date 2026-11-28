@@ -18,7 +18,7 @@ resource "digitalocean_record" "studentbase_api" {
   domain = digitalocean_domain.studentbase.id
   type   = "A"
   name   = "api"
-  value  = hcloud_server.hub.ipv4_address
+  value  = local.hub_ipv4
   ttl    = 300
 }
 
@@ -26,6 +26,6 @@ resource "digitalocean_record" "studentbase_apex" {
   domain = digitalocean_domain.studentbase.id
   type   = "A"
   name   = "@"
-  value  = hcloud_server.hub.ipv4_address
+  value  = local.hub_ipv4
   ttl    = 300
 }

@@ -193,6 +193,11 @@ can decrypt the hub key and platform secrets on first boot. Then, in order:
 
 ## Open decisions
 
+- **SQLite backups can tear** (pre-existing, both boxes). restic copies `life.db` and its
+  `-wal` one after the other while the app writes, so a snapshot can hold the two from
+  different moments. The restored copies on 2026-11-28 passed `integrity_check`, but
+  that's luck, not design. Likely fix, like Postgres's `pg_dumpall`: `sqlite3 .backup`
+  of each app database into the snapshot first.
 - **Rebooting for kernel updates** (before cutover). comin switches to a new generation
   without rebooting, so a kernel fix only takes effect at the next boot; nothing reboots
   the box today. Likely: reboot at a fixed quiet hour when the booted kernel differs from
@@ -388,18 +393,41 @@ can decrypt the hub key and platform secrets on first boot. Then, in order:
 
 ### Phase 4: Rehearse
 
-- [ ] Fresh boot restores the latest snapshot by itself; platform stacks start.
-- [ ] Deploy each app through the door; copy `platform_acme` from the old box so
-      certificates work before DNS moves.
-- [ ] `curl --resolve <host>:443:<new-ip>` for every hostname.
-- [ ] `getent passwd 33 999` shows no NixOS account owning container data.
-- [ ] Refused: `privileged: true`, a host bind mount, the `socket-proxy` network, `ports:`,
-      and life's identity deploying as `studentbase`.
-- [ ] A failing migration leaves the old release serving.
+All on 2026-11-28 unless noted. The apps were deployed by running `hub-deploy` as root
+with bundles built as `deploy-next.yml` builds them, pinned to the images the old box
+serves; the CI path (opkssh, sudo, forced command) is its own item below.
+
+- [x] Fresh boot restores the latest snapshot by itself; platform stacks start. Each app
+      from its own newest snapshot; owners kept (999:0 Postgres, 0:33/33:33 FreshRSS).
+      Postgres did ordinary crash recovery on the live-copied data directory; all 22
+      tables there, counts matching the old box up to that morning's snapshot. SQLite
+      copies pass `integrity_check` (see *Open decisions*: they can still tear).
+- [x] Deploy each app through the door: FreshRSS, woodshed, life (rehearsal secrets
+      without `NTFY_TOPIC`, so its scheduler's pushes are skipped: its data is frozen at
+      the restore, and the phone and Kindle still talk to the old box), StudentBase
+      (`migrate` ran: no pending migrations). `platform_acme` copied from the old box
+      first; Traefik then requested nothing.
+- [x] `curl --resolve <host>:443:2.31.71.76` for every hostname: StudentBase apex, www and
+      api (`/health` → `692050b`), life (`28246cd`), woodshed (`ab33857`), FreshRSS (302
+      to login), Dozzle (401: admin-auth from sops-nix), oalevelnotes apex and www (301 to
+      studentbase.app, path kept). All Let's Encrypt.
+- [x] `getent passwd 33 999` shows no account.
+- [x] Refused, live: `privileged: true`, a `/` bind mount, the `socket-proxy` network,
+      `ports:`, a route for `studentbase.app`. Each with its reason; woodshed kept
+      serving the same container and its `compose.yml` was put back.
+- [ ] Refused: life's identity deploying as `studentbase` (needs the CI path).
+- [ ] The CI path: a real `deploy-next.yml` run. Check the `sub` it prints is what the
+      door matches, opkssh logs in, `ForceCommand` and the sudo rule hold.
+- [x] A failing migration (`migrate` made to exit 1) leaves the old release serving: the
+      deploy failed with its exit code, the web container kept its ID and start time,
+      `compose.yml` was restored, no leftovers.
 - [ ] ~~Delete the new box and rebuild it from nothing~~ moved to just after cutover
       (Phase 5, step 7): the box doesn't back up until then (`backups = false` in
-      `configuration.nix`, decided 2026-11-28), so there's nothing of its own to rebuild
-      from. Its first boot does restore the old box's data, which tests the restore half.
+      `configuration.nix`), so there's nothing of its own to rebuild from. Its first
+      boot restored the old box's data, which tests the restore half.
+- [ ] Found in rehearsal, for before cutover: `hub-restore` restores Postgres from its
+      live-copied data directory, not from the `pg_dumpall` the backup takes for exactly
+      this reason. It recovered cleanly here, but the dump is the safer source.
 
 ### Phase 5: Cut over (about 15 minutes, at a quiet hour; tell StudentBase users)
 
