@@ -57,6 +57,8 @@ jobs:
           CACHE: ${{ runner.temp }}/nix-built
         run: |
           set -euo pipefail
+          # The daemon (root) set up the cache's directories when it read from it.
+          sudo chown -R "$(id -u):$(id -g)" "$CACHE"
           before=$(cd "$CACHE" && ls | sort | sha256sum)
           nix path-info --recursive ./result > "$RUNNER_TEMP/closure"
           mapfile -t built < <(nix path-info --recursive --sigs ./result | awk '!/cache\.nixos\.org-1:/ {print $1}')
