@@ -1,0 +1,47 @@
+// The Renovate settings every one of my repos shares: hub and each app's repo extend
+// it with `github>WaqasAliAbbasi/hub//.github/renovate-preset.json5`, then add their
+// own rules. hub is public, so Renovate can read it from any repo.
+{
+  $schema: "https://docs.renovatebot.com/renovate-schema.json",
+  extends: [
+    "config:recommended",
+    // One PR for everything that isn't a major bump, rather than one per package.
+    "group:allNonMajor",
+    // Actions pinned to a commit, not a tag that can be moved: a workflow that holds
+    // an OIDC token can deploy, so a hijacked tag mustn't reach it.
+    "helpers:pinGitHubActionDigests",
+  ],
+
+  // One batch a week rather than a PR per upstream release.
+  schedule: ["before 6am on monday"],
+  lockFileMaintenance: { enabled: true },
+
+  // hub.yml (docs/new-project.md in hub) lists images the way a compose file does.
+  "docker-compose": {
+    managerFilePatterns: ["/(^|/)hub\\.yml$/"],
+  },
+
+  packageRules: [
+    // Apps call hub's deploy workflow at @main on purpose: it is the box's door, and
+    // it changes with the box. Pinning it would freeze each app on an old door.
+    {
+      matchManagers: ["github-actions"],
+      matchPackageNames: ["WaqasAliAbbasi/hub"],
+      enabled: false,
+    },
+    // A new Postgres major can't read the old one's data directory: upgrading is a
+    // dump and restore by hand, never a version bump.
+    {
+      matchDatasources: ["docker"],
+      matchPackageNames: ["postgres"],
+      matchUpdateTypes: ["major"],
+      enabled: false,
+    },
+    // A hijacked npm release is usually found and pulled within days; don't be
+    // among the first to install one.
+    {
+      matchDatasources: ["npm"],
+      minimumReleaseAge: "3 days",
+    },
+  ],
+}
