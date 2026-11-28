@@ -77,16 +77,17 @@ closed**. In particular it refuses:
 
 - `privileged`, host `network`/`pid`/`ipc`/`userns`, `cap_add`, `devices`, disabling
   seccomp or AppArmor, and missing `no-new-privileges`;
-- the Docker socket and the `socket-proxy` network;
+- the Docker socket, the `socket-proxy` network, and that reserved name as a service
+  name or network alias;
 - any bind mount outside `./data` (other than the managed `.env`), and nested or
   symlinked binds;
 - published `ports` — everything goes through Traefik;
 - `build:` (images only), `env_file` other than `.env`, `include`, `extends`;
 - named volumes or networks that set `name`, `external` (other than `edge`) or driver
   options;
-- Traefik labels it doesn't recognise, router/service/middleware names other than
-  `<app>` or `<app>-*`, routes to another app's hostnames, `server.url`, and
-  `forwardauth`.
+- Traefik labels it doesn't recognise or that are baked into an image instead of the
+  Compose file, router/service/middleware names other than `<app>` or `<app>-*`,
+  routes to another app's hostnames, `server.url`, and `forwardauth`.
 - any `COMPOSE_*`/`DOCKER_*` variables in the secrets file.
 
 The checks run on `docker compose config`, and the refusals are covered by tests in

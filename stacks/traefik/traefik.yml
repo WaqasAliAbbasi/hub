@@ -30,7 +30,9 @@ entryPoints:
 providers:
   docker:
     # Via the socket proxy — this container never sees the real Docker socket.
-    endpoint: "tcp://socket-proxy:2375"
+    # Qualify with the network: an unqualified name can resolve on non-internal
+    # `edge` first, where an app could otherwise register the same alias.
+    endpoint: "tcp://socket-proxy.socket-proxy:2375"
     exposedByDefault: false # nothing routes unless it sets traefik.enable=true
     network: edge
     watch: true
