@@ -7,8 +7,9 @@ services:
     restart: always
     environment:
       # Filtered API via the platform stack's socket proxy — an internet-facing
-      # service behind one basic-auth prompt shouldn't hold the raw socket.
-      - DOCKER_HOST=tcp://socket-proxy:2375
+      # service behind one basic-auth prompt shouldn't hold the raw socket. The
+      # network-qualified name cannot be claimed by an app on `edge`.
+      - DOCKER_HOST=tcp://socket-proxy.socket-proxy:2375
     labels:
       - traefik.enable=true
       - traefik.http.routers.dozzle.rule=Host(`logs.waqasali.dev`)

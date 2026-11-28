@@ -107,7 +107,9 @@ bin/install-box 2.31.71.76     # refuses unless the IP is what ssh.waqasali.dev 
 
 `bin/install-box` builds on the server itself (it's x86_64, unlike this Mac) and
 installs the box's host key from this repo, so sops-nix can decrypt the hub key and
-platform secrets on first boot. From then on the box updates itself; `make apply` is
+platform secrets on first boot. It asks before trusting each bootstrap/kexec SSH host
+key: verify the fingerprint through Hetzner's console before accepting it (see
+`docs/disaster-recovery.md`). From then on the box updates itself; `make apply` is
 only for the cloud layer.
 
 The whole system can be built locally without installing anything, in a Linux

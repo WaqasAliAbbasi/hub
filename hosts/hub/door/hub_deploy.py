@@ -250,6 +250,14 @@ def check_labels(svc_name, labels, app, hosts):
                 raise Refused(f"service {svc_name}: middleware type in {key} is not allowed")
 
 
+def check_image_labels(svc_name, labels):
+    """Image labels bypass `compose config`, but Docker still applies them."""
+    for key in labels:
+        if key.startswith("traefik."):
+            raise Refused(f"service {svc_name}: image label {key} is not allowed; "
+                          "put Traefik labels in compose.yml")
+
+
 def check_config(config, app, hosts, app_dir):
     """Checks on `docker compose --profile '*' config --format json`. Returns the
     bind-mount sources, for check_binds."""
@@ -279,11 +287,16 @@ def check_config(config, app, hosts, app_dir):
         for key in svc:
             if key not in SERVICE_KEYS:
                 raise Refused(f"service {name}: `{key}` is not allowed")
+        if name == "socket-proxy":
+            raise Refused("service socket-proxy: name is reserved for the platform")
         if svc.get("security_opt") != ["no-new-privileges:true"]:
             raise Refused(f"service {name}: security_opt must be exactly [no-new-privileges:true]")
-        for net in svc.get("networks") or {}:
+        for net, endpoint in (svc.get("networks") or {}).items():
             if net not in networks:
                 raise Refused(f"service {name}: network {net} is not declared")
+            aliases = (endpoint or {}).get("aliases") or []
+            if "socket-proxy" in aliases:
+                raise Refused(f"service {name}: alias socket-proxy is reserved for the platform")
         check_labels(name, svc.get("labels") or {}, app, hosts)
         for vol in svc.get("volumes") or []:
             kind = vol.get("type")
@@ -385,6 +398,17 @@ class Deploy:
         # stdout and stderr both go back to CI.
         subprocess.run(cmd, env=self.env, check=True, stderr=subprocess.STDOUT)
 
+    def check_images(self, config):
+        """Refuse routing labels hidden in image metadata, before anything runs."""
+        for name, svc in config["services"].items():
+            result = subprocess.run(
+                [self.cfg["docker"], "image", "inspect", svc["image"]],
+                env=self.env, check=True, capture_output=True, text=True,
+            ).stdout
+            image = json.loads(result)[0]
+            labels = (image.get("Config") or {}).get("Labels") or {}
+            check_image_labels(name, labels)
+
     def prepare_dirs(self):
         for path in (self.cfg["srv"], self.dir):
             if os.path.islink(path):
@@ -468,6 +492,7 @@ class Deploy:
 
             log("pulling images")
             self.run("--profile", "*", "pull", "--quiet")
+            self.check_images(config)
             pre = self.spec.get("preDeploy")
             if pre:
                 if pre in self.run("config", "--services", capture=True).split():

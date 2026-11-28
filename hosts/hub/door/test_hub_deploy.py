@@ -11,6 +11,7 @@ import os
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 import yaml
 
@@ -179,6 +180,15 @@ class Refusals(unittest.TestCase):
             web(d)["networks"].append("socket-proxy")
         self.refused(mutate("life", fn), pattern="external network")
 
+    def test_socket_proxy_service_name(self):
+        self.refused(mutate("life", lambda d: d["services"].__setitem__("socket-proxy", d["services"].pop("web"))),
+                     pattern="reserved")
+
+    def test_socket_proxy_alias(self):
+        def fn(d):
+            web(d)["networks"] = {"edge": {"aliases": ["socket-proxy"]}}
+        self.refused(mutate("life", fn), pattern="reserved")
+
     def test_network_renamed(self):
         def fn(d):
             d["networks"]["mine"] = {"name": "studentbase_default"}
@@ -263,6 +273,28 @@ class Allowed(unittest.TestCase):
     def test_file_middleware(self):
         check(mutate("life", lambda d: web(d)["labels"].append("traefik.http.routers.life.middlewares=admin-auth@file")),
               "life")
+
+
+class Images(unittest.TestCase):
+    def inspect(self, image):
+        deploy = hd.Deploy({"srv": "/srv", "docker": "docker", "dockerConfig": "/x"}, "life", spec={})
+        result = subprocess.CompletedProcess([], 0, stdout=json.dumps([image]))
+        with mock.patch.object(hd.subprocess, "run", return_value=result):
+            deploy.check_images({"services": {"web": {"image": "example:latest"}}})
+
+    def test_traefik_image_label(self):
+        image = {"Config": {"Labels": {"traefik.http.routers.studentbase.rule": "Host(`studentbase.app`)"}}}
+        with self.assertRaisesRegex(Refused, "image label"):
+            self.inspect(image)
+
+    def test_other_image_metadata(self):
+        for image in [
+            {},
+            {"Config": {"Labels": None}},
+            {"Config": {"Labels": {"org.opencontainers.image.source": "example"}}},
+        ]:
+            with self.subTest(image=image):
+                self.inspect(image)
 
 
 class Bundle(unittest.TestCase):

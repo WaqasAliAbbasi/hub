@@ -14,7 +14,8 @@
 #
 # The host key is decrypted here and piped into the container: it never lands on
 # this Mac's disk. Your SSH agent is forwarded for the first login (Docker
-# Desktop's /run/host-services/ssh-auth.sock).
+# Desktop's /run/host-services/ssh-auth.sock). SSH asks for the bootstrap and kexec
+# host keys before the permanent key is sent; verify those fingerprints out of band.
 set -euo pipefail
 
 ip=${1:?usage: bin/install-box <ip>}
@@ -34,7 +35,7 @@ read -r confirm
 [ "$confirm" = "$ip" ] || { echo "not confirmed" >&2; exit 1; }
 
 sops decrypt --input-type binary --output-type binary "$repo/hosts/hub/ssh_host_ed25519_key.enc" |
-  docker run --rm -i \
+  docker run --rm -it \
     --platform linux/amd64 \
     -v hub-nix:/nix \
     -v hub-nix-cache:/root/.cache \
@@ -55,7 +56,28 @@ sops decrypt --input-type binary --output-type binary "$repo/hosts/hub/ssh_host_
         tar -C /src -xf -
       cd /src
 
-      nix run "$0" -- \
+      # The pinned nixos-anywhere hard-codes StrictHostKeyChecking=no. Its own
+      # --ssh-option cannot override that because OpenSSH takes the first value.
+      # Patch the pinned copy to ask and retain verified keys instead; -t above
+      # lets SSH read the confirmation from /dev/tty after stdin carries the key.
+      anywhere=$(nix eval --raw --expr "(builtins.getFlake \"$0\").outPath")
+      cp -r "$anywhere" /tmp/nixos-anywhere
+      chmod -R u+w /tmp/nixos-anywhere
+      nix eval --impure --raw --expr "
+        let
+          path = /tmp/nixos-anywhere/src/nixos-anywhere.sh;
+          original = builtins.readFile path;
+          old = [ \"UserKnownHostsFile=/dev/null\" \"StrictHostKeyChecking=no\" ];
+          new = [ \"UserKnownHostsFile=/tmp/nixos-anywhere-known-hosts\" \"StrictHostKeyChecking=ask\" ];
+          contains = value: builtins.replaceStrings [ value ] [ \"\" ] original != original;
+        in
+        assert contains (builtins.elemAt old 0);
+        assert contains (builtins.elemAt old 1);
+        builtins.replaceStrings old new original
+      " > /tmp/nixos-anywhere/src/nixos-anywhere.sh.patched
+      mv /tmp/nixos-anywhere/src/nixos-anywhere.sh.patched /tmp/nixos-anywhere/src/nixos-anywhere.sh
+      echo "Verify each bootstrap/kexec SSH fingerprint in the provider console before accepting it."
+      nix run /tmp/nixos-anywhere -- \
         --flake .#hub \
         --build-on remote \
         --extra-files "$extra" \

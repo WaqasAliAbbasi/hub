@@ -67,6 +67,17 @@ make apply                   # recreate the server on the same Primary IPs
 bin/install-box <ip>         # ERASES it and installs NixOS; <ip> must be what ssh.waqasali.dev resolves to
 ```
 
+The installer asks before trusting the bootstrap and kexec SSH host keys. Verify each
+fingerprint through Hetzner's web console before accepting it. The kexec installer has
+a root autologin; this prints its current fingerprint:
+
+```sh
+ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
+```
+
+Do not accept an unverified fingerprint: the permanent private host key is sent only
+after these checks and can decrypt the hub and application secrets.
+
 Then first boot does the rest, in order, with no clicks:
 
 1. Platform stacks (Traefik, Dozzle) start.
