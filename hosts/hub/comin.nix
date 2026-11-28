@@ -9,6 +9,12 @@
 # It also refuses a main that isn't a fast-forward of what it last deployed, so an
 # old signed commit can't be pushed back to roll the box back.
 #
+# jj must not write its `change-id` commit header in this repo
+# (`git.write-change-id-header = false` in the repo's jj config): comin's go-git
+# (v5.11) drops unknown headers when it rebuilds the signed bytes, so a jj commit
+# carrying one fails verification and is never deployed. GitHub, checking the raw
+# object, would still call it verified.
+#
 # A `testing-hub` branch on top of main is deployed with `switch-to-configuration
 # test` (not made the boot default), under the same signature rule.
 { lib, pkgs, ... }:

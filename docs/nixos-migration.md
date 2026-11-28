@@ -374,9 +374,17 @@ can decrypt the hub key and platform secrets on first boot. Then, in order:
 - [x] While there: the StudentBase CAA record (`letsencrypt.org`), committed in `2cf576e`
       but never applied (DigitalOcean wants the issuer with a trailing dot). Every
       certificate on the domain was already Let's Encrypt.
-- [ ] Install, on the 26.11 channel (decided 2026-11-28: it's branched, the release is
-      days away, and rehearsal outlasts that; 26.05 ends 2026-12-31). `stateVersion =
-      "26.11"`. nixos-anywhere `--build-on remote`, host key via `--extra-files`.
+- [x] Installed 2026-11-28 with `bin/install-box`, on the 26.11 channel (it's branched, the
+      release is days away, and rehearsal outlasts that; 26.05 ends 2026-12-31).
+      `stateVersion = "26.11"`. First boot: host key is the pinned one, all four secrets
+      decrypted, platform stacks up, no backup timer. Two bugs found:
+      - `hub-deploy` had no `#!` line (`substitute` to `/dev/stdout` truncated it), so
+        `hub-restore` failed with "Exec format error", and the door would have too. Fixed;
+        the build now runs the command itself and fails if it doesn't.
+      - comin refused every jj commit as unsigned: its go-git (v5.11) drops jj's
+        `change-id` header when rebuilding the signed bytes. Reproduced with that go-git;
+        fixed with `git.write-change-id-header = false` in hub's jj config (commits
+        from 208f72d onwards; earlier ones don't matter, comin only checks the head).
 
 ### Phase 4: Rehearse
 

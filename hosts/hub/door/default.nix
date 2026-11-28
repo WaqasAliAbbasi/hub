@@ -94,11 +94,19 @@ let
   # changes what Python loads. It runs as root.
   hubDeploy = pkgs.runCommand "hub-deploy" { } ''
     mkdir -p $out/bin
-    {
-      echo '#!${python}/bin/python3 -I'
-      substitute ${src}/hub_deploy.py /dev/stdout --replace-fail '@config@' '${hubDeployConfig}'
-    } > $out/bin/hub-deploy
+    # Into a file of its own first: `substitute` reopens its output, so writing it
+    # to /dev/stdout here truncated away the #! line echoed just before.
+    substitute ${src}/hub_deploy.py hub_deploy.py --replace-fail '@config@' '${hubDeployConfig}'
+    { echo '#!${python}/bin/python3 -I'; cat hub_deploy.py; } > $out/bin/hub-deploy
     chmod +x $out/bin/hub-deploy
+
+    # The policy tests import the module; this runs the command as systemd and sudo
+    # do. With no arguments it prints its usage and exits 2.
+    status=0
+    $out/bin/hub-deploy > usage 2>&1 || status=$?
+    if [ "$status" -ne 2 ] || ! grep -q 'hub-deploy <app>' usage; then
+      echo "hub-deploy doesn't run (exit $status):" >&2; cat usage >&2; exit 1
+    fi
   '';
 
   forcedCommand = name: "/run/wrappers/bin/sudo -n ${hubDeploy}/bin/hub-deploy ${name}";
