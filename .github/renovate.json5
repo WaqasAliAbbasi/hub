@@ -1,14 +1,11 @@
 {
   $schema: "https://docs.renovatebot.com/renovate-schema.json",
-  extends: ["config:recommended"],
-
-  // One batch a week rather than a PR per upstream release.
-  schedule: ["before 6am on monday"],
+  // Shared with every app's repo: weekly, grouped, actions pinned, hub.yml read.
+  extends: ["github>WaqasAliAbbasi/hub//.github/renovate-preset.json5"],
 
   // Nix support is beta in Renovate, so it's opt-in. Refreshes flake.lock within the
   // pinned NixOS channel, which is how the box gets its security fixes.
   nix: { enabled: true },
-  lockFileMaintenance: { enabled: true },
 
   // Merging a flake.lock update switches the box, so let CI gate it. Renovate's own
   // automerge (not the platform's) only merges once every status check has passed,
