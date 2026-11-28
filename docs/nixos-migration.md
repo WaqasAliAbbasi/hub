@@ -198,10 +198,10 @@ can decrypt the hub key and platform secrets on first boot. Then, in order:
   different moments. The restored copies on 2026-11-28 passed `integrity_check`, but
   that's luck, not design. Likely fix, like Postgres's `pg_dumpall`: `sqlite3 .backup`
   of each app database into the snapshot first.
-- **Rebooting for kernel updates** (before cutover). comin switches to a new generation
-  without rebooting, so a kernel fix only takes effect at the next boot; nothing reboots
-  the box today. Likely: reboot at a fixed quiet hour when the booted kernel differs from
-  the current generation's (apps come back by themselves). Needs the hour.
+- **Rebooting for kernel updates.** Resolved 2026-11-28: `reboot-for-kernel.timer`
+  reboots at 05:00 HKT (21:00 UTC) when the booted kernel differs from the current
+  generation's, and skips while an hourly backup is running. Apps come back by
+  themselves.
 - **Your own key in the Secure Enclave** (optional, Phase 0). `age-plugin-se` keeps your
   age key in the Mac's security chip behind Touch ID; the current key stays as the
   break-glass copy in Apple Passwords and leaves the disk. Check sops loads age plugins
@@ -416,8 +416,10 @@ serves; the CI path (opkssh, sudo, forced command) is its own item below.
       `ports:`, a route for `studentbase.app`. Each with its reason; woodshed kept
       serving the same container and its `compose.yml` was put back.
 - [ ] Refused: life's identity deploying as `studentbase` (needs the CI path).
-- [ ] The CI path: a real `deploy-next.yml` run. Check the `sub` it prints is what the
-      door matches, opkssh logs in, `ForceCommand` and the sudo rule hold.
+- [x] The CI path: a real `deploy.yml` run. Woodshed (`8d0d4c7`) and life (`4b321ae`)
+      deployed through it: the printed `sub` matched the door, opkssh logged in,
+      `ForceCommand` and the sudo rule held, and `/health` reported the commit.
+      StudentBase's rerun (`dd0e0dd`) was still running, not watched to completion.
 - [x] A failing migration (`migrate` made to exit 1) leaves the old release serving: the
       deploy failed with its exit code, the web container kept its ID and start time,
       `compose.yml` was restored, no leftovers.
@@ -449,13 +451,17 @@ since, and turn backups back the other way.
 
 ### Phase 6: Retire (1–2 weeks later)
 
-- [ ] Remove the old server and `hcloud_ssh_key.hub-admin` from Terraform (`prevent_destroy`
-      has to be commented out first).
-- [ ] Delete `cloud-init.yml`, `ops/`, `retire.yml`, the `sync`/`up`/`provision` make targets, CI's age
-      recipient (then `sops updatekeys`), `~/hub-ci-keys`, and the old CI key from the
-      password manager.
+- [x] Remove the old server and `hcloud_ssh_key.hub-admin` from Terraform. Done at
+      cutover: the only server is `hub`, and the key is `admin_ed25519`
+      (`terraform/server.tf`); no `prevent_destroy` remains.
+- [x] Delete `cloud-init.yml`, `ops/`, `retire.yml`, the `sync`/`up`/`platform`/
+      `provision`/`prune`/`secrets-ci-init` make targets, and CI's age recipient from
+      every `.sops.yaml` (done 2026-11-28).
+- [x] Delete `~/hub-ci-keys` (if present) and the old CI key from the password manager
+      (done 2026-11-28).
 - [ ] Renovate: automerge weekly `flake.lock` updates once CI's build passes.
-- [ ] Rewrite `README.md` and `docs/disaster-recovery.md` for the new world.
+- [x] Rewrite `README.md`, `docs/disaster-recovery.md` and `docs/new-project.md` for the
+      new world (2026-11-28).
 
 ### Every six months
 

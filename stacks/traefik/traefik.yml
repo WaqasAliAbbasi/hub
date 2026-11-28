@@ -1,5 +1,6 @@
-# Traefik static configuration. Changes here need a container restart
-# (`make platform`); anything in dynamic/ is watched and reloaded live.
+# Traefik static configuration. Changes here need the container recreated (merge to
+# main; comin reloads the stack, which recreates what changed); anything in dynamic/
+# is watched and reloaded live.
 
 global:
   checkNewVersion: false

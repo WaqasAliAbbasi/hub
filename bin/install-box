@@ -4,7 +4,7 @@
 #   bin/install-box 2.31.71.76
 #
 # ERASES THE SERVER'S DISK. Refuses unless the address is what ssh.waqasali.dev
-# resolves to (terraform/hub-next.tf), so it can't be pointed at the old box.
+# resolves to (terraform/server.tf), so it can't be pointed somewhere else.
 #
 # nixos-anywhere boots the server into an installer, partitions it (hosts/hub/
 # disko.nix), builds the system on the server itself (it's x86_64, unlike this

@@ -1,31 +1,38 @@
 # Disaster recovery
 
-Everything here is rebuildable from the repo *except two private keys*, and both live
-only on your laptop. Nothing else needs backing up: the repo is on GitHub, Terraform
-state is in Spaces, and `/srv/*/data` goes to restic nightly.
+Everything here is rebuildable from the repo and two backups *except one thing*: your
+age key. It decrypts the host key, the hub key and `RESTIC_PASSWORD`, so if it's gone,
+every backup in Spaces is unreadable forever. Keep it somewhere durable, separate from
+this laptop.
 
 ## What to keep in your password manager
 
-**`~/.config/sops/age/keys.txt`** — the one that matters. It decrypts every `*.enc*` file
-in this repo:
+**Your age key**, at sops' macOS default:
+
+```
+~/Library/Application Support/sops/age/keys.txt
+```
+
+(On Linux, `~/.config/sops/age/keys.txt`.) It decrypts every `*.enc*` file here:
 
 | File | Contents |
 |---|---|
-| `terraform/secrets.enc.env` | Hetzner + DigitalOcean tokens, Spaces keys (also the state backend's credentials) |
+| `terraform/secrets.enc.env` | Hetzner + DigitalOcean tokens, Spaces keys (also the state backend's) |
+| `hosts/hub/ssh_host_ed25519_key.enc` | the box's SSH host key — installed at rebuild, and what sops-nix decrypts with |
+| `hosts/hub/secrets.enc.yaml` | the permanent hub key, the GHCR read token |
 | `stacks/backup/secrets.enc.env` | `RESTIC_PASSWORD`, which encrypts every backup |
 | `stacks/traefik/admin-users.enc` | admin basic-auth users |
 | `projects/*/secrets.enc.env` | each project's own secrets |
 
-Losing it is unrecoverable — backups don't help, since the restic password that would
-open them is itself encrypted with this key, and this key was never in a snapshot.
+**Your admin SSH key**, `~/.ssh/id_ed25519` (public half: `hosts/hub/keys/admin.pub`),
+and its passphrase. It is the only key that logs in as root on the box, and it signs the
+commits comin deploys. Losing it locks you out of the running box (recoverable through
+Hetzner's console) and stops host changes from deploying (recoverable by adding a new key
+to `hosts/hub/keys/admin.pub` and the repo's signing setup).
 
-**`~/.ssh/id_rsa`** (with `.pub`) — provisioned to `deploy` by cloud-init and registered
-as the Hetzner SSH key, so it's also root's key and what `make provision` uses. Losing it
-locks you out of the *running* box; recoverable via the Hetzner console, or a rebuild.
-
-Nothing else. `HUB_SSH_KEY` and `SOPS_AGE_KEY` exist only as GitHub secrets, re-mintable
-as long as you still hold the age key. CI's public key is committed in
-`ops/provision.sh`, so a rebuilt box gets CI access back automatically.
+Nothing else. The box's host key and the hub key live encrypted in git; `RESTIC_PASSWORD`
+is inside the backup secret, which the age key opens. CI holds no key at all — it proves
+its identity with GitHub's OIDC token.
 
 ## Verify the backup restores
 
@@ -40,43 +47,78 @@ SOPS_AGE_KEY_FILE=/path/to/restored/keys.txt sops -d terraform/secrets.enc.env
 
 ```sh
 git clone https://github.com/WaqasAliAbbasi/hub.git && cd hub
-install -D -m 600 <restored-age-key> ~/.config/sops/age/keys.txt
-install -D -m 600 <restored-ssh-key>  ~/.ssh/id_rsa
-make ip && make ssh          # confirms both keys work
+mkdir -p "$HOME/Library/Application Support/sops/age" ~/.ssh
+install -m 600 <restored-age-key>   "$HOME/Library/Application Support/sops/age/keys.txt"
+install -m 600 <restored-admin-key> ~/.ssh/id_ed25519
+make ssh                     # confirms the key logs in as root
 ```
 
-Install `terraform`, `sops`, `age`, `rsync`. Nothing on the box changed, so there's
-nothing to redeploy.
+Install `terraform`, `sops`, `age`, `docker`, `rsync`. Nothing on the box changed, so
+there's nothing to redeploy. `make apply` and `make ip` work again once the age key is
+in place, because they decrypt `terraform/secrets.enc.env`.
 
 ## Lost the box
 
-```sh
-make apply                   # new server, firewall, and wildcard DNS
-make provision               # packages, systemd timers, CI's deploy key
-make up                      # traefik, dozzle, backup
-```
-
-**Then update the `HUB_SSH_HOST` repo secret to the new IP** (`make ip`) — Terraform
-can't reach it, and every project's deploy workflow SSHes there. Deploys fail until you do.
-
-Restore data *before* bringing projects back, or they'll initialise empty and overwrite
-good snapshots on the next backup run. As root on the box:
+The Primary IPs survive the server, and DNS and the pinned host key point at them, so a
+rebuild keeps every address and needs no secret or DNS change:
 
 ```sh
-cd /srv/platform/backup && set -a && . ./.env && set +a
-restic snapshots                          # find the one you want
-restic restore latest --target / --dry-run -vv   # check first
-restic restore latest --target /          # paths are absolute: /srv/<project>/data
+make apply                   # recreate the server on the same Primary IPs
+bin/install-box <ip>         # ERASES it and installs NixOS; <ip> must be what ssh.waqasali.dev resolves to
 ```
 
-Restored as root, so `/srv/<project>/data` keeps its original `deploy` (uid 1000)
-ownership, which is what the containers need.
+Then first boot does the rest, in order, with no clicks:
 
-Then re-run each project's deploy workflow from the Actions tab — it ships
-`compose.yml`, decrypts secrets to `/srv/<project>/.env`, and starts it.
+1. Platform stacks (Traefik, Dozzle) start.
+2. `hub-restore` runs if `/srv/.restored` doesn't exist: for each app in `apps.nix`, it
+   restores `/srv/<app>/data` and `.release` from the newest snapshot that holds them. It
+   refuses to restore over data already there.
+3. `hub-redeploy` runs (once, `/srv/.redeployed`): every kept release is deployed through
+   the door, policy check included.
+
+Backups don't run until `/srv/.restored` exists, so an empty fresh box never becomes the
+newest snapshot.
+
+Watch it:
+
+```sh
+ssh root@ssh.waqasali.dev 'systemctl status hub-restore hub-redeploy; journalctl -u hub-restore -u hub-redeploy -n 50'
+curl -sS https://woodshed.waqasali.dev/health
+```
+
+- **Planned** (stop apps → back up → rebuild): no data loss.
+- **Unplanned**: everything since the last hourly backup, up to an hour.
+- **Not backed up, on purpose**: Traefik's `acme` volume (reissued in minutes),
+  StudentBase's Redis (a cache), life's `audio` volume (podcasts that expire), logs.
+
+## Restoring by hand
+
+If the automatic restore failed part-way, or you want one snapshot, run it on the box.
+The backup credentials are already decrypted in `/run/secrets`:
+
+```sh
+ssh root@ssh.waqasali.dev
+set -a; . /run/secrets/backup_env; set +a; export HOME=/root
+
+restic snapshots                                  # find the snapshot
+restic restore latest --target / --dry-run -vv    # paths are absolute: /srv/<app>/data
+restic restore latest --target /                  # or a specific snapshot id
+```
+
+Restored as root, so `/srv/<app>/data` keeps its numeric owner (uid 1000 for app data,
+33 for FreshRSS, 999 for Postgres). Then redeploy through the door, or remove the markers
+and let the units retry:
+
+```sh
+rm -f /srv/.restored /srv/.redeployed
+systemctl start hub-restore.service
+systemctl start hub-redeploy.service
+```
+
+`hub-restore` still refuses to write over data that's already there.
 
 ## Lost both
 
-Same as above, *provided the age key survived somewhere*. If it didn't, the Hetzner and
-DigitalOcean accounts need their own password resets, and every backup in Spaces is
-unreadable forever — the whole reason the age key is tier one.
+Same as above, **provided the age key survived somewhere**. If it didn't, the Hetzner and
+DigitalOcean accounts need their own credential resets, and every backup in Spaces is
+unreadable forever — which is the whole reason the age key is tier one.

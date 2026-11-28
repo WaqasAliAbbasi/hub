@@ -13,8 +13,8 @@ mode=${1:-all}
 
 cd /srv/platform/backup
 
-# Written at 0600 by `make sync`, which decrypts secrets.enc.env on your laptop.
-# On NixOS, sops-nix decrypts it into /run/secrets and the unit sets BACKUP_ENV_FILE.
+# sops-nix decrypts it into /run/secrets; the unit sets BACKUP_ENV_FILE. The
+# default is for running this by hand.
 set -a
 . "${BACKUP_ENV_FILE:-./.env}"
 set +a

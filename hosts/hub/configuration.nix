@@ -1,6 +1,6 @@
-# The hub box on NixOS (docs/nixos-migration.md). Phase 1 gave parity with what
-# cloud-init.yml + ops/ give the Ubuntu box; Phase 2 adds sops-nix and the platform
-# stacks, then the deploy door and comin.
+# The hub box on NixOS (docs/nixos-migration.md). Declares the OS that comin keeps
+# applied from this repo: users, sshd, Docker, the platform stacks, the deploy door,
+# backups, and comin itself.
 {
   config,
   lib,
@@ -15,7 +15,7 @@ let
   # Hetzner routes a /64 to the server but doesn't announce it, so IPv6 is configured
   # statically. Filled in during Phase 3 from the Primary IP Terraform creates, which
   # outlives any one server. null means IPv4 only.
-  ipv6Address = "2a01:4f8:c015:1d73::1/64"; # the Primary IP hub-v6 (terraform/hub-next.tf)
+  ipv6Address = "2a01:4f8:c015:1d73::1/64"; # the Primary IP hub-v6 (terraform/server.tf)
 
   # Hourly backups and daily retention (see backupUnit below). Turned on at cutover,
   # 2026-11-28; while the old box was still the live one, a rehearsal box writing into
@@ -295,6 +295,48 @@ in
       # A run missed because the box was rebooting must not mean waiting a week.
       Persistent = true;
       RandomizedDelaySec = "30m";
+    };
+  };
+
+  # comin switches to a new generation without rebooting, so a kernel fix only takes
+  # effect at the next boot. Reboot at 05:00 HKT (21:00 UTC) when the booted kernel
+  # differs from the current generation's; Docker's restart policies bring every app
+  # back. It won't cut off an hourly backup.
+  systemd.services.reboot-for-kernel = {
+    description = "Reboot if the running kernel differs from the current generation's";
+    path = [
+      pkgs.coreutils
+      config.systemd.package
+    ];
+    serviceConfig = {
+      Type = "oneshot";
+      ExecStart = pkgs.writeShellScript "reboot-for-kernel" ''
+        current=$(readlink -f /run/current-system/kernel)
+        booted=$(readlink -f /run/booted-system/kernel 2>/dev/null || echo "$current")
+        if [ "$booted" = "$current" ]; then
+          echo "kernel unchanged: $current"
+          exit 0
+        fi
+
+        # The hourly backup can take a while; let it finish and try again next time.
+        state=$(systemctl show -p ActiveState --value backup.service)
+        if [ "$state" = "activating" ] || [ "$state" = "active" ]; then
+          echo "backup is $state; leaving the reboot for the next run"
+          exit 0
+        fi
+
+        echo "kernel changed: $booted -> $current; rebooting"
+        systemctl reboot
+      '';
+    };
+  };
+  systemd.timers.reboot-for-kernel = {
+    wantedBy = [ "timers.target" ];
+    timerConfig = {
+      OnCalendar = "*-*-* 21:00:00"; # 05:00 HKT; the box runs UTC
+      Persistent = true;
+      # Spread it so it doesn't deterministically race the top-of-the-hour backup.
+      RandomizedDelaySec = "15m";
     };
   };
 
