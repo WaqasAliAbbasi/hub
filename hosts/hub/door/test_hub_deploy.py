@@ -362,9 +362,6 @@ class DeployFlow(unittest.TestCase):
             return f.read()
 
     def test_deploy(self):
-        os.makedirs(self.dir)
-        with open(os.path.join(self.dir, ".env"), "w") as f:  # left by the old door
-            f.write("OLD=1\n")
         d = FakeDeploy(self.cfg, "studentbase")
         d.deploy(self.files)
         self.assertIn(("run", "--rm", "-T", "migrate"), d.calls)
@@ -381,12 +378,13 @@ class DeployFlow(unittest.TestCase):
 
     def test_failed_migration_puts_everything_back(self):
         os.makedirs(self.dir)
-        for name, content in (("compose.yml", "old\n"), (".env", "OLD=1\n")):
+        for name, content in (("compose.yml", "old\n"), ("secrets.env", "OLD=1\n")):
             with open(os.path.join(self.dir, name), "w") as f:
                 f.write(content)
         with self.assertRaises(subprocess.CalledProcessError):
             FakeDeploy(self.cfg, "studentbase", fail_on="run").deploy(self.files)
-        self.assertEqual(sorted(os.listdir(self.dir)), [".env", "compose.yml", "data"])
+        self.assertEqual(sorted(os.listdir(self.dir)), ["compose.yml", "data", "secrets.env"])
+        self.assertEqual(self.read(self.dir, "secrets.env"), "OLD=1\n")
         self.assertEqual(self.read(self.dir, "compose.yml"), "old\n")
         self.assertEqual(os.listdir(self.routes), [])
 
@@ -457,15 +455,13 @@ class Restore(unittest.TestCase):
 
     def test_newest_snapshot_holding_each_app(self):
         snapshots = [
-            # The old box: one snapshot per directory, nightly.
-            self.snap("old-life", "2026-11-27T03:01:02.123456789+08:00", "/srv/life/data"),
-            self.snap("old-sb", "2026-11-27T03:05:00.5Z", "/srv/studentbase/data"),
-            self.snap("old-pg", "2026-11-27T03:06:00Z", "/srv/platform/backup/pg-dumps"),
-            # The NixOS box: everything at once, hourly. Newer, but without studentbase.
-            self.snap("new", "2026-11-28T10:00:00.000000001Z", "/srv/life/data", "/srv/life/.release"),
+            self.snap("both", "2026-11-27T03:01:02.123456789+08:00", "/srv/life/data", "/srv/studentbase/data"),
+            self.snap("dumps", "2026-11-27T03:06:00Z", "/srv/platform/backup/pg-dumps"),
+            # Newer, but without studentbase.
+            self.snap("life", "2026-11-28T10:00:00.000000001Z", "/srv/life/data", "/srv/life/.release"),
         ]
         picks = hd.pick_restores(snapshots, ["life", "studentbase", "woodshed"])
-        self.assertEqual({a: s["id"] for a, s in picks.items()}, {"life": "new", "studentbase": "old-sb"})
+        self.assertEqual({a: s["id"] for a, s in picks.items()}, {"life": "life", "studentbase": "both"})
 
     def test_timezones_compare_as_instants(self):
         early = self.snap("a", "2026-11-27T10:00:00+08:00", "/srv/x/data")  # 02:00Z

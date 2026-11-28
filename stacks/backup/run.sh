@@ -5,19 +5,19 @@
 # written can tear them: a pg_dumpall of any running Postgres, and a `VACUUM INTO` copy
 # of every SQLite database under /srv/*/data. hub-restore restores from those.
 #
-#   run.sh          back up, then apply retention: the old box's nightly unit
-#   run.sh backup   back up only: the NixOS box, hourly
-#   run.sh prune    apply retention only: the NixOS box, daily
+#   run.sh backup   hourly (backup.service)
+#   run.sh prune    apply retention, daily (backup-prune.service)
+#
+# By hand: `systemctl start backup.service`.
 set -eu
 
-mode=${1:-all}
+mode=${1:-}
 
 cd /srv/platform/backup
 
-# sops-nix decrypts it into /run/secrets; the unit sets BACKUP_ENV_FILE. The
-# default is for running this by hand.
+# sops-nix decrypts it into /run/secrets; the unit sets BACKUP_ENV_FILE.
 set -a
-. "${BACKUP_ENV_FILE:-./.env}"
+. "${BACKUP_ENV_FILE:?set by the backup unit}"
 set +a
 
 # The hourly backup and the daily prune can overlap; wait for the other's lock
@@ -111,8 +111,7 @@ prune() {
 }
 
 case "$mode" in
-  all) backup; prune ;;
   backup) backup ;;
   prune) prune ;;
-  *) echo "usage: run.sh [backup|prune]" >&2; exit 2 ;;
+  *) echo "usage: run.sh backup|prune" >&2; exit 2 ;;
 esac

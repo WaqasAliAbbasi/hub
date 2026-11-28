@@ -17,11 +17,6 @@ let
   # outlives any one server. null means IPv4 only.
   ipv6Address = "2a01:4f8:c015:1d73::1/64"; # the Primary IP hub-v6 (terraform/server.tf)
 
-  # Hourly backups and daily retention (see backupUnit below). Turned on at cutover,
-  # 2026-11-28; while the old box was still the live one, a rehearsal box writing into
-  # the same repository would have put rehearsal data in line to be restored.
-  backups = true;
-
   # Targeted prunes, not `docker system prune`: that also removes unused networks, and
   # the platform's and apps' networks are `external` in every stack, so losing one
   # while a stack is down strands it.
@@ -266,7 +261,6 @@ in
   systemd.services.backup = backupUnit "backup" "Hourly restic backup of /srv/*/data and /srv/*/.release to Spaces";
   systemd.services.backup-prune = backupUnit "prune" "Daily restic retention (forget --prune) on the backups in Spaces";
   systemd.timers.backup = {
-    enable = backups;
     wantedBy = [ "timers.target" ];
     timerConfig = {
       OnCalendar = "hourly";
@@ -275,7 +269,6 @@ in
     };
   };
   systemd.timers.backup-prune = {
-    enable = backups;
     wantedBy = [ "timers.target" ];
     timerConfig = {
       OnCalendar = "*-*-* 04:30:00";
