@@ -1,49 +1,33 @@
 name: life
 
-# One container: a Node process that is its own OAuth 2.1 authorization server (see server/oauth/), so Traefik
-# only terminates TLS and routes. The catalog is baked into the image; ./data holds life.db: OAuth state plus the
-# personal data pushed by the phone (health, work hours). INGEST_TOKENS comes from the same .env as AUTH_PASSWORD.
+# One container: a Node process that is its own OAuth 2.1 authorization server
+# (see server/oauth/), so Traefik only terminates TLS and routes. The catalog is
+# baked into the image; ./data holds life.db.
 services:
   web:
     image: ghcr.io/waqasaliabbasi/life:${IMAGE_TAG}
-    restart: always
-    # AUTH_PASSWORD: typed on the consent page when connecting Claude. Comes from secrets.enc.env, which the
-    # deploy workflow decrypts to /srv/life/.env.
-    env_file: .env
+    # AUTH_PASSWORD and INGEST_TOKENS, from secrets.enc.env (decrypted on the box).
+    secrets: true
     environment:
-      - NODE_ENV=production
-      - PORT=3000
+      NODE_ENV: production
+      PORT: 3000
       # Required, and must be the real HTTPS origin: it is the OAuth issuer/resource URL.
-      - PUBLIC_URL=https://life.waqasali.dev
-      - DB_PATH=/app/state/life.db
+      PUBLIC_URL: https://life.waqasali.dev
+      DB_PATH: /app/state/life.db
       # Not secrets: the public FPL entry and mini-league ids the fpl_* tools default to.
-      - FPL_ENTRY_ID=8244906
-      - FPL_LEAGUE_IDS=586623,1994906
-      - AUDIO_DIR=/app/audio
+      FPL_ENTRY_ID: 8244906
+      FPL_LEAGUE_IDS: 586623,1994906
+      AUDIO_DIR: /app/audio
+    data:
+      # Backed up. At /app/state, not /app/data, so it doesn't shadow the baked-in catalog.
+      /app/state: .
     volumes:
-      # Bind mount so hub's nightly backup (which only walks /srv/*/data) sees it. Mounted at /app/state, not
-      # /app/data, so it doesn't shadow the baked-in catalog.
-      - ./data:/app/state
-      # Podcast MP3s: a named volume, outside /srv/life/data on purpose (not backed up; they expire after ~30 days).
-      - audio:/app/audio
-    # The deploy workflow creates /srv/life/data as uid 1000 (no sudo on the box).
+      # Podcast MP3s: a named volume, not backed up on purpose (they expire after ~30 days).
+      /app/audio: audio
     user: "1000:1000"
-    labels:
-      - traefik.enable=true
-      - traefik.http.routers.life.rule=Host(`life.waqasali.dev`)
-      - traefik.http.routers.life.tls.certresolver=le
-      - traefik.http.services.life.loadbalancer.server.port=3000
-      # Not admin-auth@file: a basic-auth 401 breaks Claude's OAuth handshake.
-    networks:
-      - edge
-    # The whole catalog is parsed into memory (~1,600 restaurants: roughly 150MB of heap, ~300MB peak while loading).
+    routes:
+      # No admin-auth: a basic-auth 401 breaks Claude's OAuth handshake.
+      - hosts: [life.waqasali.dev]
+        port: 3000
+    # The whole catalog is parsed into memory (~150MB of heap, ~300MB peak while loading).
     mem_limit: 512m
-    security_opt:
-      - no-new-privileges:true
-
-volumes:
-  audio:
-
-networks:
-  edge:
-    external: true

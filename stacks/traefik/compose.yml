@@ -11,7 +11,9 @@ services:
       - "443:443"
     volumes:
       - ./traefik.yml:/etc/traefik/traefik.yml:ro
-      - ./dynamic:/etc/traefik/dynamic:ro
+      # The stack unit sets DYNAMIC_DIR (platform and app routes, see traefik.yml);
+      # the default is for running this by hand.
+      - ${DYNAMIC_DIR:-./dynamic}:/etc/traefik/dynamic:ro
       # sops-nix decrypts it to /run/secrets, and the stack unit (hosts/hub/
       # stacks.nix) sets ADMIN_USERS_FILE; the default is for running this by hand.
       - ${ADMIN_USERS_FILE:-./admin-users}:/etc/traefik/admin-users:ro

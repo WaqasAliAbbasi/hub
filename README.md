@@ -12,10 +12,10 @@ Hetzner cx33 (4 vCPU / 8 GB, fsn1) — Primary IPs 2.31.71.76 / 2a01:4f8:c015:1d
 NixOS 26.11, declared in flake.nix + hosts/hub/, applied by comin from this repo
 │
 ├── platform stacks        stacks/{traefik,dozzle}, one systemd unit each
-│     traefik              :80 :443 — routes by Docker label, auto Let's Encrypt
+│     traefik              :80 :443 — routes the door writes, auto Let's Encrypt
 │
 ├── /srv/<app>/            owned by each app's own repo, deployed through the door
-│     compose.yml          the release it last deployed
+│     compose.yml          written by the door from the app's hub.yml
 │     .release/            kept, still encrypted, so a fresh box can redeploy it
 │     data/                anything stateful; restic backs it up
 │
@@ -23,10 +23,10 @@ NixOS 26.11, declared in flake.nix + hosts/hub/, applied by comin from this repo
 ```
 
 `*.waqasali.dev` is a wildcard DNS record pointing at Primary IPs that outlive the
-server, so a new subdomain works the moment a container claims it, and rebuilding the
-box never changes DNS. Traefik watches the Docker socket (through a filtered proxy),
-picks up containers labelled `traefik.enable=true`, and obtains a certificate per host
-over HTTP-01. The apex `waqasali.dev` stays on GitHub Pages.
+server, so a new subdomain works the moment an app's route names it, and rebuilding the
+box never changes DNS. Traefik routes apps by the files the deploy door writes, and the
+platform's own stacks by Docker label (through a filtered socket proxy), and obtains a
+certificate per host over HTTP-01. The apex `waqasali.dev` stays on GitHub Pages.
 
 The ownership split is deliberate: **hub owns the box and the platform; each app's repo
 owns its app.** Shipping an app never means running Terraform or editing this repo.
@@ -39,7 +39,7 @@ owns its app.** Shipping an app never means running Terraform or editing this re
 | `flake.nix`, `hosts/hub/` | The OS: users, sshd, Docker, timers, platform stacks, the deploy door, comin | Occasionally |
 | `stacks/` | Platform services (Traefik, Dozzle) as compose files, plus the backup script | Occasionally |
 | `projects/freshrss/` | One off-the-shelf image deployed from here (no repo of its own) | Rarely |
-| Each app's own repo | That app's `compose.yml`, its deploy workflow, its (encrypted) secrets | Constantly |
+| Each app's own repo | That app's `hub.yml`, its deploy workflow, its (encrypted) secrets | Constantly |
 
 `docs/nixos-migration.md` is the design record and the log of how the box got here.
 `docs/new-project.md` is how to add an app; `docs/disaster-recovery.md` is how to
@@ -60,13 +60,14 @@ app CI                                     box
 ──────                                     ───
 build + push image (unchanged)
 opkssh login github     (GitHub vouches for the repo; no stored key)
-ssh <app>@hub ── stdin: compose.yml ─────► the login for that repo can run one thing:
+ssh <app>@hub ── stdin: hub.yml ─────────► the login for that repo can run one thing:
                  (tag filled in)            `sudo hub-deploy <its app>`. No shell, no
                  + secrets.enc.env          forwarding, not in `docker`. hub-deploy, as
-                   (still encrypted)        root, takes a per-app lock, runs a policy
-                                            check, decrypts secrets with the hub key,
-                                            pulls → migrates while the old release
-                                            serves → `up -d`, and keeps the release.
+                   (still encrypted)        root, takes a per-app lock, reads hub.yml,
+                                            decrypts secrets with the hub key, writes
+                                            the compose file, pulls → migrates while
+                                            the old release serves → `up -d`, writes
+                                            the routes, and keeps the release.
 ◄──────────────── log + exit code ─────────
 wait for /health to report the new SHA
 ```
@@ -77,10 +78,12 @@ its numeric id, a pinned uid, its hostnames — which creates its login, binds i
 repo's `production` environment (which you restrict to `main` in GitHub), and limits it
 to `hub-deploy <app>`. A compromised repo can't touch another app.
 
-`hub-deploy` refuses anything not on its allowlist: `privileged`, host namespaces,
-added capabilities, the Docker socket, bind mounts outside the app's own `./data`,
-published ports, `build:`, routes to another app's hostnames, and so on. It fails
-closed: the running release keeps serving.
+An app doesn't send a compose file. It sends `hub.yml`, a manifest that can only say
+safe things (images, environment, state under `./data`, routes to its own hostnames),
+and the door writes the compose file and Traefik routes from it. So there's no
+`privileged`, host namespace, socket mount or published port to refuse: there's no way
+to say one. Anything else in the manifest is refused, and the running release keeps
+serving.
 
 ## Setup and rebuilding
 
