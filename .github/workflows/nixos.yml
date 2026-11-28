@@ -21,6 +21,8 @@ on:
 
 permissions:
   contents: read
+  # Magic Nix Cache (below) asks for this.
+  id-token: write
 
 jobs:
   build:
@@ -28,5 +30,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: cachix/install-nix-action@v31
+      # Caches what this workflow builds (opkssh, sops-install-secrets, comin) in the
+      # GitHub Actions cache, so a run only rebuilds what changed. Zero config, no
+      # secrets; the first run is cold, later ones pull the results.
+      - uses: DeterminateSystems/magic-nix-cache-action@v15
       - name: Build the system
         run: nix build .#nixosConfigurations.hub.config.system.build.toplevel --print-build-logs
