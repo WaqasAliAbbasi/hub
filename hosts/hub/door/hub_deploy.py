@@ -502,7 +502,7 @@ class Deploy:
         if not os.path.lexists(self.data):
             # Owned by the uid the apps' containers run as (see `apps` in Nix).
             os.mkdir(self.data, 0o755)
-            os.chown(self.data, self.cfg["dataUid"], self.cfg["dataUid"])
+            os.chown(self.data, self.cfg["dataUid"], self.cfg["dataGid"])
         elif os.path.islink(self.data):
             raise Refused(f"{self.data} is a symlink")
 

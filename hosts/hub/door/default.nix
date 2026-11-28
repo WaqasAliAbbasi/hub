@@ -69,6 +69,7 @@ let
       hubKey = config.sops.secrets.hub_age_key.path;
       srv = "/srv";
       dataUid = config.users.users.apps.uid;
+      dataGid = config.users.groups.apps.gid;
       lockDir = "/run/hub-deploy";
       # Where Traefik's file provider reads (hosts/hub/stacks.nix).
       routesDir = config.systemd.services.stack-traefik.environment.DYNAMIC_DIR;

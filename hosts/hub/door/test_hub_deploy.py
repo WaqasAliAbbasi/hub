@@ -302,7 +302,8 @@ class DeployFlow(unittest.TestCase):
         self.routes = os.path.join(root, "routes")
         os.mkdir(self.routes)
         self.cfg = {"apps": SPECS, "srv": os.path.join(root, "srv"), "routesDir": self.routes,
-                    "dockerConfig": "/x", "docker": "docker", "dataUid": os.getuid()}
+                    "dockerConfig": "/x", "docker": "docker", "dataUid": os.getuid(),
+                    "dataGid": os.getgid()}
         os.mkdir(self.cfg["srv"])
         self.dir = os.path.join(self.cfg["srv"], "studentbase")
         self.files = {"hub.yml": fixture("studentbase"), "secrets.enc.env": "ENC"}
