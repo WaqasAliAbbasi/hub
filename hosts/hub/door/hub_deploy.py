@@ -613,9 +613,8 @@ class Deploy:
                 f.write(content)
             os.replace(path + ".new", path)
 
-    # What a deploy replaces. `.env` is the old door's secrets file: compose reads
-    # it for its own settings, so it's moved aside, and put back if the deploy fails.
-    MANAGED = ("compose.yml", SECRETS_FILE, ".env")
+    # What a deploy replaces, and puts back if it fails.
+    MANAGED = ("compose.yml", SECRETS_FILE)
 
     def restore(self):
         for name in self.MANAGED:
@@ -643,7 +642,6 @@ class Deploy:
 
         self.install("compose.yml", yaml.safe_dump(compose, sort_keys=False), 0o644)
         self.install(SECRETS_FILE, secrets, 0o600)
-        self.install(".env", None, 0o600)
         try:
             log("pulling images")
             self.run("--profile", "*", "pull", "--quiet")
@@ -726,9 +724,8 @@ def retire(cfg, app):
     d.run("down", "--remove-orphans")
     if d.containers():
         raise Refused(f"containers labelled {app} are still there after down")
-    for name in (SECRETS_FILE, ".env"):  # .env: an app last deployed by the old door
-        if os.path.lexists(os.path.join(d.dir, name)):
-            os.remove(os.path.join(d.dir, name))
+    if os.path.lexists(os.path.join(d.dir, SECRETS_FILE)):
+        os.remove(os.path.join(d.dir, SECRETS_FILE))
     retired = os.path.join(cfg["srv"], ".retired")
     os.makedirs(retired, mode=0o700, exist_ok=True)
     dest = os.path.join(retired, f"{app}-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}")
@@ -749,9 +746,8 @@ def _restic_time(t):
 
 
 def pick_restores(snapshots, apps, srv="/srv"):
-    """For each app, the newest snapshot that holds its data. Not simply the
-    newest snapshot: the old box backed each directory up separately, so its
-    newest snapshot is one app's."""
+    """For each app, the newest snapshot that holds its data, so an app missing
+    from the newest snapshot still comes back from the last one that had it."""
     picks = {}
     for app in apps:
         want = f"{srv}/{app}/data"
@@ -972,10 +968,7 @@ def redeploy(cfg):
     for app in sorted(cfg["apps"]):
         release = os.path.join(cfg["srv"], app, ".release")
         if not os.path.isfile(os.path.join(release, "hub.yml")):
-            if os.path.isfile(os.path.join(release, "compose.yml")):
-                log(f"{app}: its kept release is a compose.yml from the old door; it waits for its next CI deploy")
-            else:
-                log(f"{app}: no kept release; it waits for its next CI deploy")
+            log(f"{app}: no kept release; it waits for its next CI deploy")
             continue
         files = {}
         for name in BUNDLE_FILES:
