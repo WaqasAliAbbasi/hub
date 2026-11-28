@@ -68,7 +68,8 @@ sqlite_copies() {
   find /srv/*/data -xdev -type f -size +99c \
     ! -name '*-wal' ! -name '*-shm' ! -name '*-journal' 2>/dev/null |
   while IFS= read -r db; do
-    [ "$(head -c 15 "$db")" = "SQLite format 3" ] || continue
+    # Its 16-byte header, "SQLite format 3\0", as hex: the shell can't hold a null.
+    [ "$(od -An -tx1 -N16 "$db" | tr -d ' \n')" = 53514c69746520666f726d6174203300 ] || continue
     rel=${db#/srv/}
     owner=$(stat -c %u:%g "$db")
     # As the database's owner: if sqlite3 has to create its -wal or -shm, they must

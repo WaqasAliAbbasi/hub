@@ -34,20 +34,30 @@ echo "This erases $ip and installs the hub box on it. Type the address again to 
 read -r confirm
 [ "$confirm" = "$ip" ] || { echo "not confirmed" >&2; exit 1; }
 
+# Two steps into one container, because Docker won't give a container a TTY while
+# its stdin is a pipe: the key goes in through `exec -i`, into a tmpfs (memory, not
+# the container's disk), and the install runs through `exec -it`, so SSH can ask.
+cid=$(docker run -d --rm \
+  --platform linux/amd64 \
+  --tmpfs /secrets:mode=0700 \
+  -v hub-nix:/nix \
+  -v hub-nix-cache:/root/.cache \
+  -v "$repo:/hub:ro" \
+  -v /run/host-services/ssh-auth.sock:/run/ssh-agent \
+  -e SSH_AUTH_SOCK=/run/ssh-agent \
+  -e NIX_CONFIG=$'experimental-features = nix-command flakes\nfilter-syscalls = false' \
+  "$image" sleep infinity)
+trap 'docker rm -f "$cid" >/dev/null 2>&1' EXIT
+
 sops decrypt --input-type binary --output-type binary "$repo/hosts/hub/ssh_host_ed25519_key.enc" |
-  docker run --rm -it \
-    --platform linux/amd64 \
-    -v hub-nix:/nix \
-    -v hub-nix-cache:/root/.cache \
-    -v "$repo:/hub:ro" \
-    -v /run/host-services/ssh-auth.sock:/run/ssh-agent \
-    -e SSH_AUTH_SOCK=/run/ssh-agent \
-    -e NIX_CONFIG=$'experimental-features = nix-command flakes\nfilter-syscalls = false' \
-    "$image" sh -euc '
-      # The files nixos-anywhere copies onto the new root before first boot.
-      extra=$(mktemp -d)
+  docker exec -i "$cid" sh -c 'umask 077; cat > /secrets/ssh_host_ed25519_key'
+
+docker exec -it "$cid" sh -euc '
+      # The files nixos-anywhere copies onto the new root before first boot, in
+      # the tmpfs with the key.
+      extra=$(mktemp -d -p /secrets)
       install -d -m 755 "$extra/etc/ssh"
-      (umask 077; cat > "$extra/etc/ssh/ssh_host_ed25519_key")
+      mv /secrets/ssh_host_ed25519_key "$extra/etc/ssh/"
       install -m 644 /hub/hosts/hub/keys/ssh_host_ed25519_key.pub "$extra/etc/ssh/"
 
       # The same filtered copy of the repo bin/nix uses.
