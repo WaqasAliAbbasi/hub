@@ -5,8 +5,9 @@
   $schema: "https://docs.renovatebot.com/renovate-schema.json",
   extends: [
     "config:recommended",
-    // One PR for everything that isn't a major bump, rather than one per package.
-    "group:allNonMajor",
+    // One PR a week with every update in it, majors included, rather than one per
+    // package.
+    "group:all",
     // Actions pinned to a commit, not a tag that can be moved: a workflow that holds
     // an OIDC token can deploy, so a hijacked tag mustn't reach it.
     "helpers:pinGitHubActionDigests",
