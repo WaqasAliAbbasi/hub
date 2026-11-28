@@ -3,9 +3,6 @@ name: nixos
 # Builds the whole NixOS system for the hub box, so a broken config, or a nixpkgs
 # update that removed an option, fails here instead of on the box. Nothing is deployed.
 on:
-  # Also runnable by hand (Actions -> nixos -> Run workflow) to check the cache or a
-  # build without a push.
-  workflow_dispatch:
   pull_request:
     paths:
       - flake.nix
