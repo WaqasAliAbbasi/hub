@@ -158,7 +158,7 @@ Files:
 | `terraform/secrets.enc.env` | Hetzner + DigitalOcean tokens, account-level Spaces keys | Terraform |
 | `hosts/hub/secrets.enc.yaml` | the hub key, the GHCR read token | sops-nix on the box |
 | `stacks/backup/secrets.enc.env` | scoped `hub-backup` Spaces key, restic repo + password | the backup timer |
-| `stacks/traefik/admin-users.enc` | bcrypt htpasswd for the admin UIs | Traefik |
+| `stacks/dozzle/users.enc` | Dozzle's `users.yml` (bcrypt) | Dozzle |
 | `projects/*/secrets.enc.env` | each project's own secrets | the box, at deploy |
 
 ```sh
@@ -216,7 +216,7 @@ purpose.
   root on the host.
 - **Inside an app, nothing authenticates.** Each app's routed services share
   `edge-<app>` with Traefik alone, and Dozzle sits on `admin` with Traefik alone, so no
-  app can reach another's containers, or Dozzle without its basic auth. Within one app,
+  app can reach another's containers, or Dozzle except through Traefik. Within one app,
   though, any service can reach any other (`docs/new-project.md`).
 - **Backups are versioned, not immutable.** The box's readwrite Spaces key could
   `restic forget` everything; bucket versioning keeps deleted objects recoverable for 30

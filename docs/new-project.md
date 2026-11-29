@@ -85,11 +85,11 @@ That's the whole list: any other key is refused, and so are YAML anchors and dup
 | `data` | `{<path in container>: <dir under ./data>}`; `.` is `./data` itself. Backed up |
 | `volumes` | `{<path in container>: <name>}`, the named volume `<app>_<name>`. **Not** backed up |
 | `tmpfs` | a list of paths in the container |
-| `routes` | a list of `{hosts, port, path?, priority?, middlewares?}` |
+| `routes` | a list of `{hosts, port, path?, priority?}` |
 
 A route's `hosts` must be in the app's `apps.nix` `hosts`. `path` is a plain prefix
-(`/api`), `priority` a number (higher wins), and `middlewares` may only be
-`[admin-auth]` (basic auth; security headers apply to every route already).
+(`/api`), and `priority` a number (higher wins). Security headers apply to every
+route; there is no auth in front of it, so an app handles its own login.
 
 What the door sets, whatever the app says:
 

@@ -11,11 +11,9 @@ services:
       - "443:443"
     volumes:
       - ./traefik.yml:/etc/traefik/traefik.yml:ro
-      # The stack unit (hosts/hub/stacks.nix) sets both: DYNAMIC_DIR, platform and
-      # app routes (see traefik.yml), and ADMIN_USERS_FILE, which sops-nix decrypts
-      # to /run/secrets.
+      # Set by the stack unit (hosts/hub/stacks.nix): platform and app routes (see
+      # traefik.yml).
       - ${DYNAMIC_DIR:?set by the stack unit}:/etc/traefik/dynamic:ro
-      - ${ADMIN_USERS_FILE:?set by the stack unit}:/etc/traefik/admin-users:ro
       # Named volume: Traefik writes acme.json at 0600 and refuses wider permissions.
       - acme:/acme
     # Traefik joins every routable network — it is the only thing that needs to

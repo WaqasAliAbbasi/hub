@@ -57,14 +57,11 @@ let
   # `up -d`, start and reload; extraFiles are compose files layered over the stack's.
   stacks = {
     traefik = {
-      environment = {
-        ADMIN_USERS_FILE = config.sops.secrets.traefik_admin_users.path;
-        DYNAMIC_DIR = dynamicDir;
-      };
+      environment.DYNAMIC_DIR = dynamicDir;
       prepare = installDynamic;
       extraFiles = [ traefikAppNetworks ];
     };
-    dozzle = { };
+    dozzle.environment.USERS_FILE = config.sops.secrets.dozzle_users.path;
   };
 
   # The stack as compose reads it, in the Nix store. The store is world-readable, so
@@ -130,9 +127,9 @@ in
   # Bind-mounted into Traefik. Docker resolves the /run/secrets symlink when the
   # container is created, so a changed file needs the container recreated: a restart
   # (down, up), not a reload.
-  sops.secrets.traefik_admin_users = {
-    sopsFile = ../../stacks/traefik/admin-users.enc;
+  sops.secrets.dozzle_users = {
+    sopsFile = ../../stacks/dozzle/users.enc;
     format = "binary";
-    restartUnits = [ "stack-traefik.service" ];
+    restartUnits = [ "stack-dozzle.service" ];
   };
 }

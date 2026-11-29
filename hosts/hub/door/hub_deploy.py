@@ -118,9 +118,6 @@ CREDENTIALED_REGISTRY = "ghcr.io"
 
 RESTART = {"always", "unless-stopped", "on-failure", "no"}
 DEPENDS = {"started": "service_started", "healthy": "service_healthy", "completed": "service_completed_successfully"}
-# Middlewares a route may name, from stacks/traefik/dynamic. security-headers
-# isn't one: the websecure entry point applies it to every router already.
-MIDDLEWARES = {"admin-auth": "admin-auth@file"}
 # Platform names, kept off every app's services so none can stand in for one.
 RESERVED = {"socket-proxy", "traefik", "dozzle"}
 
@@ -193,7 +190,7 @@ def _env_value(where, value):
 
 
 def _route(where, node, hosts):
-    _mapping(where, node, required=("hosts", "port"), optional=("path", "priority", "middlewares"))
+    _mapping(where, node, required=("hosts", "port"), optional=("path", "priority"))
     route = {"hosts": _list(f"{where}.hosts", node["hosts"], _str), "port": _int(f"{where}.port", node["port"], 1, 65535)}
     if not route["hosts"]:
         raise Refused(f"{where}.hosts: must name at least one hostname")
@@ -204,11 +201,6 @@ def _route(where, node, hosts):
         route["path"] = _str(f"{where}.path", node["path"], PATH_PREFIX)
     if "priority" in node:
         route["priority"] = _int(f"{where}.priority", node["priority"], 1, 1_000_000)
-    if "middlewares" in node:
-        route["middlewares"] = _list(f"{where}.middlewares", node["middlewares"], _str)
-        for mw in route["middlewares"]:
-            if mw not in MIDDLEWARES:
-                raise Refused(f"{where}.middlewares: {mw!r} is not one of {', '.join(sorted(MIDDLEWARES))}")
     return route
 
 
@@ -456,8 +448,6 @@ def render_routes(manifest, app):
                       "service": backend}
             if "priority" in route:
                 router["priority"] = route["priority"]
-            if "middlewares" in route:
-                router["middlewares"] = [MIDDLEWARES[m] for m in route["middlewares"]]
             routers[f"{app}--{name}--{i}"] = router
     if not routers:
         return None
