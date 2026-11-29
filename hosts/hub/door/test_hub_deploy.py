@@ -143,12 +143,12 @@ class RealApps(unittest.TestCase):
         # Not interpolated: config writes a literal `$` back out escaped, as `$$`.
         self.assertEqual((env["X"], env["Y"]), ("$${HOME}", "$$$$a"))
 
-    def test_path_and_middleware(self):
+    def test_path(self):
         text = mutate(lambda d: web(d)["routes"].append(
-            {"hosts": ["life.waqasali.dev"], "port": 9000, "path": "/admin", "middlewares": ["admin-auth"]}))
+            {"hosts": ["life.waqasali.dev"], "port": 9000, "path": "/admin"}))
         router = hd.render_routes(parse(text), "life")["http"]["routers"]["life--web--1"]
         self.assertEqual(router["rule"], "(Host(`life.waqasali.dev`)) && PathPrefix(`/admin`)")
-        self.assertEqual(router["middlewares"], ["admin-auth@file"])
+        self.assertNotIn("middlewares", router)
 
     def test_no_routes(self):
         text = mutate(lambda d: web(d).pop("routes"))
@@ -194,14 +194,10 @@ class Refusals(unittest.TestCase):
             with self.subTest(path=path):
                 self.refused(mutate(lambda d: web(d)["routes"][0].__setitem__("path", path)), "path")
 
-    def test_unknown_middleware(self):
-        for mw in ["forwardauth", "dozzle@docker", "security-headers"]:
-            with self.subTest(mw=mw):
-                self.refused(mutate(lambda d: web(d)["routes"][0].__setitem__("middlewares", [mw])), "middlewares")
-
     def test_route_keys(self):
         for key, value in [("url", "http://socket-proxy:2375"), ("service", "api@internal"),
-                           ("entryPoints", ["internal"]), ("rule", "HostRegexp(`.+`)")]:
+                           ("entryPoints", ["internal"]), ("rule", "HostRegexp(`.+`)"),
+                           ("middlewares", ["dozzle@docker"])]:
             with self.subTest(key=key):
                 self.refused(mutate(lambda d: web(d)["routes"][0].__setitem__(key, value)), f"`{key}`")
 

@@ -1,7 +1,6 @@
 # Only real dynamic config belongs in this directory — Traefik's file provider
 # parses every .yml here, so a stray one gets logged as a config error. On the box
-# these are copied to /var/lib/traefik-dynamic as platform-*.yml (stacks.nix). The
-# basic-auth users file lives one level up, at stacks/traefik/admin-users.
+# these are copied to /var/lib/traefik-dynamic as platform-*.yml (stacks.nix).
 
 http:
   middlewares:
@@ -14,9 +13,3 @@ http:
         contentTypeNosniff: true
         frameDeny: true
         referrerPolicy: strict-origin-when-cross-origin
-
-    # Admin surfaces opt in per-router — not global, so public services never
-    # get a basic-auth prompt by accident.
-    admin-auth:
-      basicAuth:
-        usersFile: /etc/traefik/admin-users

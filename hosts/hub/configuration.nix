@@ -223,8 +223,8 @@ in
   # added in door/default.nix). `edge` is Traefik's way in and out: its published ports
   # and ACME need a network that isn't --internal. socket-proxy and admin are
   # --internal, and only containers explicitly attached can reach anything on them:
-  # the filtered Docker API (Traefik, Dozzle), and Dozzle (Traefik), which has no
-  # login of its own and must sit where no app can reach it.
+  # the filtered Docker API (Traefik, Dozzle), and Dozzle (Traefik), which reads
+  # every container's logs and must sit where no app can reach it.
   systemd.services.docker-networks = {
     description = "Create the shared Docker networks";
     requires = [ "docker.service" ];

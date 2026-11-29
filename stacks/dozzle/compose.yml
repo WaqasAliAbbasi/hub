@@ -7,24 +7,35 @@ services:
     restart: always
     environment:
       # Filtered API via the platform stack's socket proxy — an internet-facing
-      # service behind one basic-auth prompt shouldn't hold the raw socket. The
+      # service behind one login shouldn't hold the raw socket. The
       # network-qualified name cannot be claimed by an app.
       - DOCKER_HOST=tcp://socket-proxy.socket-proxy:2375
+      # Dozzle's own login, against /data/users.yml (bcrypt hashes).
+      - DOZZLE_AUTH_PROVIDER=simple
+    volumes:
+      # Dozzle's session secret and per-user settings, so a recreate (an image bump)
+      # doesn't log everyone out. Not backed up: losing it costs one login.
+      - data:/data
+      # stacks/dozzle/users.enc, which sops-nix decrypts to /run/secrets; the stack
+      # unit (hosts/hub/stacks.nix) sets USERS_FILE. Read-only over the volume.
+      - ${USERS_FILE:?set by the stack unit}:/data/users.yml:ro
     labels:
       - traefik.enable=true
       - traefik.http.routers.dozzle.rule=Host(`logs.waqasali.dev`)
       - traefik.http.routers.dozzle.tls.certresolver=le
-      - traefik.http.routers.dozzle.middlewares=admin-auth@file
       - traefik.http.services.dozzle.loadbalancer.server.port=8080
-    # Dozzle has no login of its own; the basic auth is Traefik's. So it sits on
-    # `admin`, which only Traefik shares (--internal), never where an app could reach
-    # it directly and read every container's logs and environment.
+    # Behind its login Dozzle reads every container's logs and environment, so it
+    # sits on `admin`, which only Traefik shares (--internal), never where an app
+    # could reach it directly and try that login off the public edge.
     networks:
       - admin
       - socket-proxy
     mem_limit: 64m
     security_opt:
       - no-new-privileges:true
+
+volumes:
+  data:
 
 networks:
   admin:
