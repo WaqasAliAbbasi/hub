@@ -61,7 +61,7 @@ let
       prepare = installDynamic;
       extraFiles = [ traefikAppNetworks ];
     };
-    dozzle.environment.USERS_FILE = config.sops.secrets.dozzle_users.path;
+    dozzle = { };
   };
 
   # The stack as compose reads it, in the Nix store. The store is world-readable, so
@@ -123,13 +123,4 @@ in
 
   # Before any unit: hub-deploy writes into it too.
   systemd.tmpfiles.rules = [ "d ${dynamicDir} 0755 root root -" ];
-
-  # Bind-mounted into Traefik. Docker resolves the /run/secrets symlink when the
-  # container is created, so a changed file needs the container recreated: a restart
-  # (down, up), not a reload.
-  sops.secrets.dozzle_users = {
-    sopsFile = ../../stacks/dozzle/users.enc;
-    format = "binary";
-    restartUnits = [ "stack-dozzle.service" ];
-  };
 }
