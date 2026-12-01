@@ -12,7 +12,7 @@ TFENV     = sops exec-env terraform/secrets.enc.env
 # docs/disaster-recovery.md.
 BOX      := root@ssh.waqasali.dev
 
-.PHONY: help secrets-init secrets init fmt validate plan apply destroy ip ssh ps logs disk prune check show build test-door
+.PHONY: help secrets-init secrets init fmt validate plan apply destroy ip ssh ps logs dozzle disk prune check show build test-door
 
 help:
 	@echo "First time only:"
@@ -28,6 +28,7 @@ help:
 	@echo "  make ssh       shell on the box (root)"
 	@echo "  make ps        what is running"
 	@echo "  make logs      tail traefik"
+	@echo "  make dozzle    Dozzle at http://localhost:$(DOZZLE_PORT), over SSH (Ctrl-C closes it)"
 	@echo "  make disk      disk usage, and when cleanup last ran"
 	@echo "  make prune     run the weekly Docker cleanup now"
 	@echo ""
@@ -111,6 +112,13 @@ ps:
 
 logs:
 	@ssh $(BOX) 'docker logs -f --tail 100 platform-traefik-1'
+
+# Dozzle listens only on the box's loopback (stacks/dozzle/compose.yml): this tunnel
+# is the way in. DOZZLE_PORT=... if 8888 is taken here.
+DOZZLE_PORT ?= 8888
+dozzle:
+	@echo "Dozzle: http://localhost:$(DOZZLE_PORT) (Ctrl-C to close)"
+	@ssh -N -o ExitOnForwardFailure=yes -L $(DOZZLE_PORT):127.0.0.1:8080 $(BOX)
 
 # The weekly cleanup runs on its own (docker-cleanup.timer); these are for checking it.
 disk:

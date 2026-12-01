@@ -6,29 +6,22 @@ services:
     image: amir20/dozzle:v11@sha256:74600d62dd73a72a5d36fbd0c98af649203df921d74310b7ed383ef63392358e
     restart: always
     environment:
-      # Filtered API via the platform stack's socket proxy — an internet-facing
-      # service behind one login shouldn't hold the raw socket. The
+      # Filtered API via the platform stack's socket proxy, never the raw socket. The
       # network-qualified name cannot be claimed by an app.
       - DOCKER_HOST=tcp://socket-proxy.socket-proxy:2375
-      # Dozzle's own login, against /data/users.yml (bcrypt hashes).
-      - DOZZLE_AUTH_PROVIDER=simple
+    # Not on the internet: Dozzle reads every container's logs and environment (warden's
+    # signing key included), so the only way in is an SSH tunnel as root (`make dozzle`),
+    # which already sees all of that. Hence no login of its own. Docker 28+ keeps a
+    # loopback-published port off the LAN too.
+    ports:
+      - "127.0.0.1:8080:8080"
     volumes:
-      # Dozzle's session secret and per-user settings, so a recreate (an image bump)
-      # doesn't log everyone out. Not backed up: losing it costs one login.
+      # Per-user settings, so a recreate (an image bump) keeps them. Not backed up.
       - data:/data
-      # stacks/dozzle/users.enc, which sops-nix decrypts to /run/secrets; the stack
-      # unit (hosts/hub/stacks.nix) sets USERS_FILE. Read-only over the volume.
-      - ${USERS_FILE:?set by the stack unit}:/data/users.yml:ro
-    labels:
-      - traefik.enable=true
-      - traefik.http.routers.dozzle.rule=Host(`logs.waqasali.dev`)
-      - traefik.http.routers.dozzle.tls.certresolver=le
-      - traefik.http.services.dozzle.loadbalancer.server.port=8080
-    # Behind its login Dozzle reads every container's logs and environment, so it
-    # sits on `admin`, which only Traefik shares (--internal), never where an app
-    # could reach it directly and try that login off the public edge.
+    # `default` (this project's own bridge) only so the port can be published: an
+    # --internal network can't be. Nothing else joins it.
     networks:
-      - admin
+      - default
       - socket-proxy
     mem_limit: 64m
     security_opt:
@@ -38,7 +31,5 @@ volumes:
   data:
 
 networks:
-  admin:
-    external: true
   socket-proxy:
     external: true

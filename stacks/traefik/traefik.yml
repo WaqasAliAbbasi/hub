@@ -28,22 +28,8 @@ entryPoints:
     address: ":8080"
 
 providers:
-  docker:
-    # Via the socket proxy — this container never sees the real Docker socket.
-    # Qualify with the network: an unqualified name can resolve on another of
-    # Traefik's networks first, such as an app's edge-<app>, where the app could
-    # otherwise register the same alias.
-    endpoint: "tcp://socket-proxy.socket-proxy:2375"
-    exposedByDefault: false # nothing routes unless it sets traefik.enable=true
-    # Only the platform's own stacks route by label. Apps' routes are files the
-    # deploy door writes (below), so neither an app's compose nor labels baked
-    # into its image can add a route. compose sets this label on every container
-    # it creates, over any image label of the same name.
-    constraints: "LabelRegex(`com.docker.compose.project`, `^(platform|dozzle)$`)"
-    # Where the platform's labelled services (Dozzle) are reached.
-    network: admin
-    watch: true
-
+  # Every route is a file: no Docker provider, so no container label (an app's, or
+  # one baked into an image) can add a route, and Traefik holds no Docker API access.
   # On the box, /var/lib/traefik-dynamic (hosts/hub/stacks.nix): this repo's
   # dynamic/*.yml, copied in as platform-*.yml, beside the app-<app>.yml files
   # hub-deploy writes. One directory, since Traefik watches only the top level.

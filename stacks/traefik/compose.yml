@@ -17,15 +17,12 @@ services:
       # Named volume: Traefik writes acme.json at 0600 and refuses wider permissions.
       - acme:/acme
     # Traefik joins every routable network — it is the only thing that needs to
-    # reach all of them. `edge` is its own way in and out (ports, ACME); `admin` is
-    # where Dozzle sits. Each app's edge-<app> is added on the box from apps.nix
-    # (hosts/hub/stacks.nix, traefikAppNetworks), so no two apps share a network.
+    # reach all of them. `edge` is its own way in and out (ports, ACME). Each app's
+    # edge-<app> is added on the box from apps.nix (hosts/hub/stacks.nix,
+    # traefikAppNetworks), so no two apps share a network. No Docker API: every route
+    # is a file (traefik.yml).
     networks:
       - edge
-      - admin
-      - socket-proxy
-    depends_on:
-      - socket-proxy
     healthcheck:
       test: ["CMD", "traefik", "healthcheck", "--ping"]
       interval: 20s
@@ -36,8 +33,8 @@ services:
     security_opt:
       - no-new-privileges:true
 
-  # The only container holding the real Docker socket. Traefik and Dozzle talk to
-  # this instead, so compromising either yields a read-only, GET-only slice of the
+  # The only container holding the real Docker socket. Dozzle talks to this
+  # instead, so compromising it yields a read-only, GET-only slice of the
   # API (no exec, no create, no volumes) rather than root on the host. Lives on
   # `socket-proxy`, an --internal network created by NixOS (docker-networks) — never on
   # `edge`, so nothing routable can reach it.
@@ -45,7 +42,7 @@ services:
     image: tecnativa/docker-socket-proxy:v0.5.0@sha256:1f5038b54f06c3e18422902cf00ba21803d1c97805aae032e5e6673d532d3459
     restart: always
     environment:
-      - CONTAINERS=1 # list/inspect/logs/stats — what Traefik and Dozzle need
+      - CONTAINERS=1 # list/inspect/logs/stats — what Dozzle needs
       - INFO=1       # Dozzle's host stats
       # EVENTS, PING and VERSION default to allowed; every POST and everything
       # else (exec, images, volumes, networks) stays denied.
@@ -62,8 +59,6 @@ volumes:
 
 networks:
   edge:
-    external: true
-  admin:
     external: true
   socket-proxy:
     external: true

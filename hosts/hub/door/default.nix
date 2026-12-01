@@ -124,10 +124,8 @@ in
   # `<app>--<service>`, which only stay unique while no name holds a `--`.
   #
   # An app's name is its compose project. `platform` (stacks/traefik) and `dozzle` are
-  # the platform's: Traefik's Docker provider routes by labels only for those projects
-  # (traefik.yml, constraints), so an app named after one would have its image's labels
-  # become routes, and its volumes would be the platform's (`platform_acme` holds the
-  # certificates' keys).
+  # the platform's: an app named after one would share its containers and volumes
+  # (`platform_acme` holds the certificates' keys).
   assertions = [
     {
       assertion = lib.all (name: builtins.match "[a-z0-9]+(-[a-z0-9]+)*" name != null) (

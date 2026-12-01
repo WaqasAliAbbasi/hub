@@ -221,10 +221,9 @@ in
 
   # The platform networks the stacks declare as `external` (each app's edge-<app> is
   # added in door/default.nix). `edge` is Traefik's way in and out: its published ports
-  # and ACME need a network that isn't --internal. socket-proxy and admin are
-  # --internal, and only containers explicitly attached can reach anything on them:
-  # the filtered Docker API (Traefik, Dozzle), and Dozzle (Traefik), which reads
-  # every container's logs and must sit where no app can reach it.
+  # and ACME need a network that isn't --internal. socket-proxy is --internal, and only
+  # Dozzle is attached to reach the filtered Docker API on it. (`admin`, where Dozzle
+  # once sat behind Traefik, is no longer created; an existing one is harmless.)
   systemd.services.docker-networks = {
     description = "Create the shared Docker networks";
     requires = [ "docker.service" ];
@@ -238,7 +237,6 @@ in
     script = ''
       docker network inspect edge >/dev/null 2>&1 || docker network create edge
       docker network inspect socket-proxy >/dev/null 2>&1 || docker network create --internal socket-proxy
-      docker network inspect admin >/dev/null 2>&1 || docker network create --internal admin
     '';
   };
 

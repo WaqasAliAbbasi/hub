@@ -210,13 +210,15 @@ purpose.
 
 ## Known tradeoffs
 
-- **Only the socket proxy holds the Docker socket.** Traefik and Dozzle talk to a
-  GET-only filtered API (`socket-proxy` in `stacks/traefik/compose.yml`, on an
-  `--internal` network), so compromising either yields container metadata and logs, not
-  root on the host.
+- **Only the socket proxy holds the Docker socket.** Dozzle talks to a GET-only filtered
+  API (`socket-proxy` in `stacks/traefik/compose.yml`, on an `--internal` network);
+  Traefik has no Docker access at all, since every route is a file.
+- **Dozzle isn't on the internet.** It can read every container's logs and environment,
+  so it listens only on the box's loopback, reached by `make dozzle` (an SSH tunnel as
+  root, who sees all of that anyway).
 - **Inside an app, nothing authenticates.** Each app's routed services share
-  `edge-<app>` with Traefik alone, and Dozzle sits on `admin` with Traefik alone, so no
-  app can reach another's containers, or Dozzle except through Traefik. Within one app,
+  `edge-<app>` with Traefik alone, so no app can reach another's containers, or Dozzle.
+  Within one app,
   though, any service can reach any other (`docs/new-project.md`).
 - **Backups are versioned, not immutable.** The box's readwrite Spaces key could
   `restic forget` everything; bucket versioning keeps deleted objects recoverable for 30
