@@ -71,3 +71,8 @@ accessLog:
     statusCodes:
       - "400-599"
     minDuration: "2s"
+  fields:
+    names:
+      # Some URLs carry their own credential (life's podcast, calendar and Kindle links), and a slow PNG render or a
+      # wrong token would otherwise write it here, where Dozzle shows it. RouterName still says which app it was.
+      RequestPath: drop
