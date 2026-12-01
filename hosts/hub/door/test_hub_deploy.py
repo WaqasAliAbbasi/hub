@@ -30,6 +30,7 @@ SPECS = {
     "woodshed": {"hosts": ["woodshed.waqasali.dev"], "images": ["ghcr.io/waqasaliabbasi/woodshed"]},
     "freshrss": {"hosts": ["read.waqasali.dev"], "images": ["ghcr.io/waqasaliabbasi/freshrss"]},
     "warden": {"hosts": ["warden.waqasali.dev"], "images": ["ghcr.io/waqasaliabbasi/warden"]},
+    "mailbox": {"hosts": ["mailbox.waqasali.dev"], "images": ["ghcr.io/waqasaliabbasi/mailbox"]},
 }
 
 
