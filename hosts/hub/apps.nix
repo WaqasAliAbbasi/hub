@@ -43,6 +43,13 @@
     hosts = [ "woodshed.waqasali.dev" ];
   };
 
+  warden = {
+    repo = "WaqasAliAbbasi/warden";
+    repoId = 1479281655;
+    uid = 2105;
+    hosts = [ "warden.waqasali.dev" ];
+  };
+
   # An upstream image, deployed from this repo (projects/freshrss).
   freshrss = {
     repo = "WaqasAliAbbasi/hub";

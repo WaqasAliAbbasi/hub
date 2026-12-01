@@ -29,6 +29,7 @@ SPECS = {
     "life": {"hosts": ["life.waqasali.dev"], "images": ["ghcr.io/waqasaliabbasi/life"]},
     "woodshed": {"hosts": ["woodshed.waqasali.dev"], "images": ["ghcr.io/waqasaliabbasi/woodshed"]},
     "freshrss": {"hosts": ["read.waqasali.dev"], "images": ["ghcr.io/waqasaliabbasi/freshrss"]},
+    "warden": {"hosts": ["warden.waqasali.dev"], "images": ["ghcr.io/waqasaliabbasi/warden"]},
 }
 
 
