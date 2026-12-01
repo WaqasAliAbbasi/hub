@@ -158,7 +158,6 @@ Files:
 | `terraform/secrets.enc.env` | Hetzner + DigitalOcean tokens, account-level Spaces keys | Terraform |
 | `hosts/hub/secrets.enc.yaml` | the hub key, the GHCR read token | sops-nix on the box |
 | `stacks/backup/secrets.enc.env` | scoped `hub-backup` Spaces key, restic repo + password | the backup timer |
-| `stacks/dozzle/users.enc` | Dozzle's `users.yml` (bcrypt) | Dozzle |
 | `projects/*/secrets.enc.env` | each project's own secrets | the box, at deploy |
 
 ```sh

@@ -21,7 +21,6 @@ this laptop.
 | `hosts/hub/ssh_host_ed25519_key.enc` | the box's SSH host key — installed at rebuild, and what sops-nix decrypts with |
 | `hosts/hub/secrets.enc.yaml` | the permanent hub key, the GHCR read token |
 | `stacks/backup/secrets.enc.env` | `RESTIC_PASSWORD`, which encrypts every backup |
-| `stacks/dozzle/users.enc` | Dozzle's login users |
 | `projects/*/secrets.enc.env` | each project's own secrets |
 
 **Your admin SSH key**, `~/.ssh/id_ed25519` (public half: `hosts/hub/keys/admin.pub`),

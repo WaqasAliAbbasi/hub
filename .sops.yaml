@@ -11,7 +11,7 @@ creation_rules:
       age1ewmzgvcp5urdm29a6a967yta90e9dya00gt49gry57gg9h8huvcqlswzft,
       age1s7dndqshekze2e56wuvvy5a8ddan3gav0quzujy72wgg07xanp4s5q7z0w
   # Secrets the NixOS box decrypts itself with sops-nix: yours and the box's.
-  # The hub key, Dozzle's users, the backup credentials. The second
+  # The hub key, the backup credentials. The second
   # recipient is the box's SSH host key as an age key
   # (`ssh-to-age -i hosts/hub/keys/ssh_host_ed25519_key.pub`); a new host key
   # means changing it here, then `sops updatekeys` on each file this matches.
