@@ -50,6 +50,13 @@
     hosts = [ "warden.waqasali.dev" ];
   };
 
+  mailbox = {
+    repo = "WaqasAliAbbasi/mailbox";
+    repoId = 1479986314;
+    uid = 2106;
+    hosts = [ "mailbox.waqasali.dev" ];
+  };
+
   # An upstream image, deployed from this repo (projects/freshrss).
   freshrss = {
     repo = "WaqasAliAbbasi/hub";
