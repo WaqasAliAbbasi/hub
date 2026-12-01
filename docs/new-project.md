@@ -5,6 +5,14 @@ hub's `hosts/hub/apps.nix`**. That entry is the whole registration: it creates t
 login on the box, binds it to the repo's `production` environment, and limits it to
 `hub-deploy <app>`. There are no deploy keys and no secrets in CI.
 
+Checklist, in order (the first push deploys, so it comes last):
+
+- [ ] the app's repo exists, with a `production` environment limited to `main` (step 1)
+- [ ] its entry in `apps.nix`, and its `hub.yml` in `hosts/hub/door/testdata/`, merged here and applied by comin (step 1)
+- [ ] `hub.yml` and the deploy workflow in the app's repo (steps 2, 3)
+- [ ] if it has secrets: `secrets.enc.env` containing **`HUB_APP=<app>`**; the door refuses the deploy without it (step 4)
+- [ ] push to `main` (step 6)
+
 ## 1. Register it in apps.nix
 
 In `hosts/hub/apps.nix`, add the app. This is a hub change: commit it to `main` (signed),
@@ -193,7 +201,8 @@ creation_rules:
 Then create or re-key it:
 
 ```sh
-sops secrets.enc.env        # or: sops updatekeys secrets.enc.env
+echo 'HUB_APP=<app>' > secrets.enc.env && sops -e -i secrets.enc.env   # a new file, named first
+sops secrets.enc.env        # add the rest; or: sops updatekeys secrets.enc.env
 ```
 
 It must hold `HUB_APP=<app>` (the app's name in `apps.nix`), encrypted like any other
