@@ -5,6 +5,8 @@ repo and the box applies it by itself; each app lives in its own repo and deploy
 through a locked door. Adding a project is an entry here and a `hub.yml` there —
 no DNS change, no certificate step, and no stored SSH key in CI.
 
+![App repos deploy through a keyless door into the hub server, where Traefik routes *.waqasali.dev to each app, backed up hourly with restic.](docs/cover.png)
+
 ## How it works
 
 ```
