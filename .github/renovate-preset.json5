@@ -10,16 +10,23 @@
     "helpers:pinGitHubActionDigests",
   ],
 
-  // One batch a week rather than a PR per upstream release. All of Monday, as
-  // Mend's hosted runs can come hours apart. Lock file maintenance has a default
-  // schedule of its own (before 4am), which the top-level one doesn't replace.
-  schedule: ["on monday"],
-  lockFileMaintenance: { enabled: true, schedule: ["on monday"] },
+  // One batch a month, to keep the git history short: all of the 1st (UTC), as Mend's
+  // hosted runs can come hours apart, with no hourly cap on PRs that could push some
+  // to the next month. Lock file maintenance has a default schedule of its own, which
+  // the top-level one doesn't replace.
+  schedule: ["* * 1 * *"],
+  lockFileMaintenance: { enabled: true, schedule: ["* * 1 * *"] },
+  prHourlyLimit: 0,
+
+  // Security fixes don't wait for the 1st, but only for packages a repo lists itself:
+  // the ones those pull in are left to lock file maintenance.
+  osvVulnerabilityAlerts: true,
 
   // Renovate's own automerge, not GitHub's: it only merges a PR once every check has
   // passed, and never one that no CI ran on. It merges on a later run, so it can
   // take some hours.
   platformAutomerge: false,
+  automergeStrategy: "squash", // one commit per PR
 
   // Lock file maintenance installs whatever is newest, unless npm itself is told to
   // wait. The rule below does the same for updates in package.json.
@@ -31,7 +38,7 @@
   },
 
   packageRules: [
-    // One PR a week for everything but majors, which each get their own, so one that
+    // One PR a month for everything but majors, which each get their own, so one that
     // breaks doesn't hold up the rest. group:allNonMajor would leave out digests and
     // pins, and open a PR for each.
     {

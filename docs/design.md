@@ -133,8 +133,9 @@ newest snapshot.
   `bin/install-box`. Watch `hub-restore` and `hub-redeploy`, then check every
   hostname. If disko's `mkfs` can't find a `/dev/disk/by-partlabel/…` path, that's
   a race; rerun `bin/install-box` against the installer it left running.
-- **Weekly**: Renovate's PR, and its `flake.lock` update, which automerges once CI builds.
-  In the apps' repos everything but majors automerges once the tests pass, and deploys.
+- **Monthly**: Renovate's PR, and one for each major. Security fixes come when published.
+- **Weekly**: Renovate's `flake.lock` update, which automerges once CI builds. In the apps'
+  repos everything but majors automerges once the tests pass, and deploys.
 
 ## Open
 
