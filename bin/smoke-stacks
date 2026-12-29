@@ -64,7 +64,16 @@ YML
 
 docker network create edge >/dev/null
 docker network create --internal socket-proxy >/dev/null
-docker compose -f traefik/compose.yml up -d --quiet-pull --wait --wait-timeout 120
+
+# GitHub's runners sometimes have 443 in use for a moment. Only that error is retried,
+# after printing what holds the port.
+for try in 1 2 3 4 5; do
+  docker compose -f traefik/compose.yml up -d --quiet-pull --wait --wait-timeout 120 2>&1 |
+    tee "$work/up.log" && break
+  grep -q 'address already in use' "$work/up.log" && [ "$try" -lt 5 ] || fail "Traefik didn't start"
+  { sudo -n ss -tanp || ss -tanp; } 2>/dev/null | grep -E ':(80|443) ' >&2 || true
+  sleep 5
+done
 docker compose -f dozzle/compose.yml up -d --quiet-pull --wait --wait-timeout 120
 
 freshrss=$(sed -n 's/^ *image: *//p' "$repo/projects/freshrss/hub.yml")
