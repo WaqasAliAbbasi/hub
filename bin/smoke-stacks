@@ -46,6 +46,11 @@ retry() {
 sed -i 's|^\( *\)storage: /acme/acme.json|&\n\1caServer: https://127.0.0.1:1/directory|' traefik/traefik.yml
 grep -q 'caServer: https://127.0.0.1:1/' traefik/traefik.yml || fail "couldn't turn off Let's Encrypt"
 
+# Only on 127.0.0.1: some of GitHub's runners have a proxy of their own on 127.0.0.2:443,
+# which publishing on every address clashes with.
+sed -i -E 's|^( *- ")(80:80\|443:443)"|\1127.0.0.1:\2"|' traefik/compose.yml
+[ "$(grep -c '"127.0.0.1:' traefik/compose.yml)" = 2 ] || fail "couldn't publish Traefik on 127.0.0.1 only"
+
 # FreshRSS's route, the shape hub-deploy writes.
 cat >"$DYNAMIC_DIR/app-smoke.yml" <<'YML'
 http:
@@ -64,16 +69,7 @@ YML
 
 docker network create edge >/dev/null
 docker network create --internal socket-proxy >/dev/null
-
-# GitHub's runners sometimes have 443 in use for a moment. Only that error is retried,
-# after printing what holds the port.
-for try in 1 2 3 4 5; do
-  docker compose -f traefik/compose.yml up -d --quiet-pull --wait --wait-timeout 120 2>&1 |
-    tee "$work/up.log" && break
-  grep -q 'address already in use' "$work/up.log" && [ "$try" -lt 5 ] || fail "Traefik didn't start"
-  { sudo -n ss -tanp || ss -tanp; } 2>/dev/null | grep -E ':(80|443) ' >&2 || true
-  sleep 5
-done
+docker compose -f traefik/compose.yml up -d --quiet-pull --wait --wait-timeout 120
 docker compose -f dozzle/compose.yml up -d --quiet-pull --wait --wait-timeout 120
 
 freshrss=$(sed -n 's/^ *image: *//p' "$repo/projects/freshrss/hub.yml")
