@@ -64,6 +64,7 @@ in
     ./stacks.nix
     ./door
     ./comin.nix
+    ./alerts.nix
   ];
 
   nixpkgs.hostPlatform = "x86_64-linux";

@@ -85,7 +85,14 @@ let
         ]
         ++ map (f: "-f ${f}") (stack.extraFiles or [ ])
       );
-      up = "${compose} up -d --remove-orphans --wait --wait-timeout 120";
+      # The alert is here, not in OnFailure=: a failed reload leaves the unit active, so
+      # systemd wouldn't call it, and every update is a reload.
+      up = pkgs.writeShellScript "stack-${name}-up" ''
+        ${compose} up -d --remove-orphans --wait --wait-timeout 120 && exit
+        ${lib.getExe config.hub.alert} "${name}: update failed" \
+          "It didn't start and isn't rolled back: revert it in hub." || true
+        exit 1
+      '';
     in
     {
       description = "Platform stack ${name} (stacks/${name}/compose.yml)";

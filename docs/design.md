@@ -30,11 +30,15 @@ tags filled in) and `secrets.enc.env`, still encrypted. `hub-deploy`, as root
 2. reads `hub.yml`, refusing anything it doesn't describe;
 3. decrypts the secrets with the hub key, refusing them unless `HUB_APP` names this app;
 4. writes the compose file, pulls, runs the pre-deploy service (a migration) while the
-   old release serves, then `up -d`;
+   old release serves, then `up -d`. If the new release doesn't start, or a routed port
+   doesn't answer steadily, the old one is started again;
 5. writes the app's Traefik routes;
 6. keeps the release, still encrypted, in `/srv/<app>/.release`.
 
-It fails closed: on any refusal or error the running release keeps serving.
+It fails closed: on any refusal or error the running release keeps serving, or is put
+back. A migration isn't undone, so it must suit the release before it too. The failed
+release's last log lines are in `/srv/<app>/failed-release.log`, and a failed deploy
+alerts your phone (`hosts/hub/alerts.nix`). Traefik and Dozzle alert but aren't put back.
 
 **Generated, not checked.** An app can't send a compose file, only `hub.yml`, which can
 say only safe things (`docs/new-project.md` has the full list). The door writes the rest:

@@ -6,6 +6,7 @@ file the door writes from each must be one the real `docker compose config`
 accepts and reads as intended. Every refusal is one mutation of them that must fail.
 """
 
+import itertools
 import json
 import os
 import re
@@ -321,13 +322,17 @@ def sealed(app):
 class FakeDeploy(hd.Deploy):
     """The deploy with docker and sops replaced: records compose commands."""
 
-    def __init__(self, cfg, app, fail_on=None):
+    ANSWER_INTERVAL = 0
+    ANSWER_TIMEOUT = 0.05
+
+    def __init__(self, cfg, app, fail_on=None, answering=lambda: True, fail_times=99):
         super().__init__(cfg, app)
-        self.calls, self.fail_on = [], fail_on
+        self.calls, self.fail_on, self.answering, self.fail_times = [], fail_on, answering, fail_times
 
     def run(self, *args, capture=False):
         self.calls.append(args)
-        if self.fail_on and self.fail_on in args:
+        if self.fail_on and self.fail_on in args and self.fail_times > 0:
+            self.fail_times -= 1
             raise subprocess.CalledProcessError(1, ["docker", "compose", *args])
         return ""
 
@@ -337,6 +342,9 @@ class FakeDeploy(hd.Deploy):
 
     def mounted_now(self):
         return []
+
+    def answers(self, service, route):
+        return self.answering()
 
 
 class DeployFlow(unittest.TestCase):
@@ -385,6 +393,72 @@ class DeployFlow(unittest.TestCase):
         self.assertEqual(self.read(self.dir, "secrets.env"), "OLD=1\n")
         self.assertEqual(self.read(self.dir, "compose.yml"), "old\n")
         self.assertEqual(os.listdir(self.routes), [])
+
+    def deploy_over_old(self, **kwargs):
+        """A deploy that fails once started, over a release that was running."""
+        FakeDeploy(self.cfg, "studentbase").deploy(self.files)
+        path = os.path.join(self.dir, "compose.yml")
+        with open(path, "w") as f:
+            f.write("old\n")
+        release = self.read(self.dir, ".release", "deployed-at")
+        d = FakeDeploy(self.cfg, "studentbase", **kwargs)
+        with self.assertRaises(hd.Failed) as e:
+            d.deploy(self.files)
+        self.assertEqual(self.read(path), "old\n")
+        self.assertEqual(sorted(os.listdir(self.dir)), [".release", "compose.yml", "data", "failed-release.log", "secrets.env"])
+        self.assertEqual(os.stat(os.path.join(self.dir, "failed-release.log")).st_mode & 0o777, 0o600)
+        self.assertEqual(self.read(self.dir, ".release", "deployed-at"), release)
+        self.assertEqual([c[0] for c in d.calls if c[0] == "up"], ["up", "up"])
+        return str(e.exception)
+
+    def test_release_that_does_not_start_is_rolled_back(self):
+        self.assertIn("previous release is running again", self.deploy_over_old(fail_on="up", fail_times=1))
+
+    def test_release_that_does_not_answer_is_rolled_back(self):
+        self.assertRegex(self.deploy_over_old(answering=lambda: False), "web:.* didn't answer.*running again")
+
+    def test_release_that_keeps_crashing_is_rolled_back(self):
+        # Up at one look, down at the next: `up --wait` calls that healthy.
+        looks = itertools.cycle([True, False])
+        self.assertIn("steadily", self.deploy_over_old(answering=lambda: next(looks)))
+
+    def test_rollback_that_fails_says_so(self):
+        self.assertIn("may be down", self.deploy_over_old(fail_on="up"))
+
+    def test_rollback_without_logs(self):
+        real = FakeDeploy.run
+
+        def run(d, *args, **kwargs):
+            if args[0] == "logs":
+                raise subprocess.CalledProcessError(1, ["docker", "compose", *args])
+            return real(d, *args, **kwargs)
+        with mock.patch.object(FakeDeploy, "run", run), mock.patch.object(hd, "FAILED_LOG", "x"):
+            FakeDeploy(self.cfg, "studentbase").deploy(self.files)
+            d = FakeDeploy(self.cfg, "studentbase", answering=lambda: False)
+            with self.assertRaisesRegex(hd.Failed, "running again"):
+                d.deploy(self.files)
+
+    def test_first_release_has_nothing_to_go_back_to(self):
+        with self.assertRaisesRegex(hd.Failed, "no previous release"):
+            FakeDeploy(self.cfg, "studentbase", fail_on="up").deploy(self.files)
+
+    def test_alerts(self):
+        def run(error):
+            def fn():
+                raise error
+            cfg = {**self.cfg, "lockDir": os.path.join(self.tmp.name, "lock"), "alert": "hub-alert"}
+            with mock.patch.object(hd.subprocess, "run") as sent:
+                return hd.with_lock(cfg, "life", fn), [c.args[0] for c in sent.call_args_list]
+        self.assertEqual(run(hd.Failed("no"))[0], 1)
+        for error in (hd.Failed("no"), Refused("no"), subprocess.CalledProcessError(1, ["docker", "pull"])):
+            with self.subTest(error=error):
+                _, sent = run(error)
+                self.assertEqual(len(sent), 1)
+                self.assertEqual(sent[0][0], "hub-alert")
+                self.assertIn("life", sent[0][1])
+
+    def test_failed_alert_changes_nothing(self):
+        hd.alert({"alert": "/nonexistent"}, "t", "m")
 
     def test_secrets_missing(self):
         with self.assertRaisesRegex(Refused, "no secrets.enc.env"):

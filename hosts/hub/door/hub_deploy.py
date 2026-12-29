@@ -11,9 +11,12 @@ has secrets, `secrets.enc.env`, still encrypted. As root, this:
   3. decrypts the secrets with the hub key, refusing them unless they name this
      app (HUB_APP);
   4. writes the compose file itself, pulls, runs the app's pre-deploy service (a
-     migration) while the old release serves, then `up -d`;
+     migration) while the old release serves, then `up -d`; if the new release
+     doesn't start or answer, puts the old one back;
   5. writes the app's Traefik routes;
   6. keeps the release, still encrypted, in /srv/<app>/.release.
+
+A deploy that fails sends a push to your phone (alert).
 
 As root only (see USAGE at the bottom), it also retires an app, and on a fresh
 box restores every app's data and redeploys its kept release.
@@ -29,6 +32,7 @@ here; its Docker provider only sees the platform's own stacks (stacks/traefik).
 
 import datetime
 import fcntl
+import http.client
 import io
 import json
 import os
@@ -51,6 +55,7 @@ BUNDLE_FILES = {"hub.yml", "secrets.enc.env"}
 # behind, so `up -d` never starts it.
 PRE_DEPLOY_PROFILE = "pre-deploy"
 SECRETS_FILE = "secrets.env"
+FAILED_LOG = "failed-release.log"
 # The key in every app's secrets.enc.env naming the app it belongs to. Every app's
 # secrets are encrypted to the same hub key, so without it any app's door would
 # decrypt any other app's file sent in its bundle (check_secrets_app).
@@ -62,6 +67,10 @@ DEFAULT_PIDS_LIMIT = 512
 
 class Refused(Exception):
     """The deploy breaks policy. Nothing was changed."""
+
+
+class Failed(Exception):
+    """The new release didn't start or answer. Says what is running now."""
 
 
 # ---------------------------------------------------------------- reading hub.yml
@@ -503,6 +512,15 @@ def log(msg):
     print(f"hub-deploy: {msg}", flush=True)
 
 
+def alert(cfg, title, message):
+    """A push to your phone (hosts/hub/alerts.nix). Best effort: it mustn't change
+    how the deploy itself ends."""
+    try:
+        subprocess.run([cfg["alert"], title, message], env={"PATH": "/var/empty"}, check=True, timeout=30)
+    except (OSError, subprocess.SubprocessError) as e:
+        log(f"couldn't send an alert: {e}")
+
+
 def read_bundle(stream):
     raw = stream.read(MAX_BUNDLE + 1)
     if len(raw) > MAX_BUNDLE:
@@ -647,7 +665,11 @@ class Deploy:
             raise
 
         log("starting the new release")
-        self.run("up", "-d", "--remove-orphans", "--wait", "--wait-timeout", "300")
+        try:
+            self.up()
+            self.wait_until_answering(manifest)
+        except (Failed, subprocess.CalledProcessError) as e:
+            self.roll_back(e)
         self.install_routes(routes)
         self.keep_release(files)
         for name in self.MANAGED:
@@ -655,6 +677,87 @@ class Deploy:
             if os.path.lexists(path):
                 os.remove(path)
         log("deployed")
+
+    def up(self):
+        self.run("up", "-d", "--remove-orphans", "--wait", "--wait-timeout", "300")
+
+    def roll_back(self, error):
+        """Start the previous release again. Its pre-deploy step isn't undone: the old
+        release already served through the new one's. No check_binds: deploy() has
+        checked that neither release's mounts sit under the other's, so the new one
+        can't have swapped a directory the old one mounts."""
+        why = str(error) if isinstance(error, Failed) else "it didn't start"
+        log(f"the new release failed: {why}")
+        self.keep_failed_logs()
+        if not os.path.lexists(os.path.join(self.dir, "compose.yml.prev")):
+            raise Failed(f"{why}, and there is no previous release to go back to")
+        self.restore()
+        log("starting the previous release again")
+        try:
+            self.up()
+        except subprocess.CalledProcessError:
+            raise Failed(f"{why}, and the previous release didn't start again either: it may be down") from None
+        raise Failed(f"{why}. The previous release is running again")
+
+    def keep_failed_logs(self):
+        """The failed containers' last lines, which going back throws away. In a file
+        only root reads, never CI's output: some apps' CI logs are public."""
+        try:
+            logs = self.run("logs", "--no-color", "--tail", "200", capture=True)
+            path = os.path.join(self.dir, FAILED_LOG)
+            with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+                f.write(logs)
+            log(f"its last log lines are in {path} on the box")
+        except (OSError, subprocess.CalledProcessError) as e:
+            log(f"couldn't keep its logs: {e}")
+
+    ANSWER_TIMEOUT = 90
+    ANSWER_INTERVAL = 5
+
+    def wait_until_answering(self, manifest):
+        """`up --wait` is satisfied by a container that is merely running, even
+        between two crashes, unless its image has a healthcheck. So every routed port
+        must also answer, twice in a row."""
+        routes = [(name, r) for name, svc in manifest.items() for r in svc["routes"]]
+        deadline = time.monotonic() + self.ANSWER_TIMEOUT
+        streak = 0
+        while True:
+            silent = [f"{name}:{r['port']}" for name, r in routes if not self.answers(name, r)]
+            streak = 0 if silent else streak + 1
+            if streak == 2 or not routes:
+                return
+            if time.monotonic() > deadline:
+                raise Failed(f"{', '.join(silent) or 'it'} didn't answer steadily within {self.ANSWER_TIMEOUT}s")
+            time.sleep(self.ANSWER_INTERVAL)
+
+    def answers(self, service, route):
+        """Whether a routed port answers HTTP, with anything but a server error. Asked
+        on the container's own address: Traefik still has the old release's routes."""
+        ids = subprocess.run(
+            [self.cfg["docker"], "ps", "-q", "--filter", f"label=com.docker.compose.project={self.app}",
+             "--filter", f"label=com.docker.compose.service={service}"],
+            env=self.env, check=True, capture_output=True, text=True,
+        ).stdout.split()
+        if not ids:
+            return False
+        inspected = subprocess.run([self.cfg["docker"], "inspect", *ids], env=self.env,
+                                   capture_output=True, text=True)
+        if inspected.returncode != 0:
+            return False  # it went away in between
+        for container in json.loads(inspected.stdout):
+            network = container["NetworkSettings"]["Networks"].get(edge_network(self.app)) or {}
+            if not network.get("IPAddress"):
+                return False
+            conn = http.client.HTTPConnection(network["IPAddress"], int(route["port"]), timeout=5)
+            try:
+                conn.request("GET", route.get("path", "/"), headers={"Host": route["hosts"][0]})
+                if conn.getresponse().status >= 500:
+                    return False
+            except (OSError, http.client.HTTPException):
+                return False
+            finally:
+                conn.close()
+        return True
 
     def install_routes(self, routes):
         """The app's file in Traefik's dynamic directory, which it watches. Written
@@ -977,8 +1080,8 @@ def redeploy(cfg):
     return 0
 
 
-def with_lock(cfg, app, fn):
-    """Run fn under the app's lock, turning failures into an exit code."""
+def with_lock(cfg, app, fn, alerts=True):
+    """Run fn under the app's lock, turning failures into an exit code and an alert."""
     os.makedirs(cfg["lockDir"], mode=0o700, exist_ok=True)
     with open(os.path.join(cfg["lockDir"], f"{app}.lock"), "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -987,9 +1090,19 @@ def with_lock(cfg, app, fn):
         except Refused as e:
             log(f"refused: {e}")
             log("nothing changed; whatever was running still is")
+            if alerts:
+                alert(cfg, f"{app}: deploy refused", "Nothing changed; whatever was running still is.")
             return 2
+        except Failed as e:
+            log(f"failed: {e}")
+            if alerts:
+                alert(cfg, f"{app}: deploy failed", f"The new release failed: {e}.")
+            return 1
         except subprocess.CalledProcessError as e:
             log(f"failed: {' '.join(str(c) for c in e.cmd[1:])} exited {e.returncode}")
+            if alerts:
+                alert(cfg, f"{app}: deploy failed",
+                      "It failed before the new release started; whatever was running still is.")
             return 1
     return 0
 
@@ -1021,7 +1134,7 @@ def main(argv):
         if args == ["--redeploy"]:
             return redeploy(cfg)
         if len(args) == 2:
-            return with_lock(cfg, args[1], lambda: retire(cfg, args[1]))
+            return with_lock(cfg, args[1], lambda: retire(cfg, args[1]), alerts=False)
         log(USAGE)
         return 2
 
