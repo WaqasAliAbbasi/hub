@@ -57,6 +57,17 @@ backup() {
   fi
 }
 
+# Whether SQLite's check finds a database sound. "TEXT value in <column>" isn't damage:
+# text that looks like a number, in a column typed as one. FreshRSS's entry.hash is
+# random bytes in a BINARY column, which SQLite counts as numeric, so some are bound to.
+# No limit on the lines worth having: past the default 100, real damage could go unseen.
+sound() {
+  found=$(sqlite3 "$1" 'pragma quick_check(1000000)' < /dev/null) && [ -n "$found" ] || return 1
+  bad=$(printf '%s\n' "$found" | grep -vxE 'ok|TEXT value in .*') || return 0
+  printf '%s\n' "$bad" | head -n 20 >&2
+  return 1
+}
+
 # A consistent copy of every SQLite database under /srv/*/data, at the same path
 # under /srv/platform/backup/sqlite (so /srv/life/data/life.db is copied to
 # sqlite/life/data/life.db). Found by the file's header, so a new app needs nothing.
@@ -81,7 +92,7 @@ sqlite_copies() {
     chown "$owner" "$stage"
     if timeout 600 setpriv --reuid="${owner%:*}" --regid="${owner#*:}" --clear-groups \
          sqlite3 -bail -cmd ".timeout 60000" "$db" "VACUUM INTO '$stage/copy'" < /dev/null &&
-       [ "$(sqlite3 "$stage/copy" 'pragma quick_check' < /dev/null)" = ok ] &&
+       sound "$stage/copy" &&
        # VACUUM INTO always writes a rollback-journal database; a WAL one (header
        # byte 18 is 2) is restored as WAL, as it was.
        { [ "$(od -An -tu1 -j18 -N1 "$db" | tr -d ' ')" != 2 ] ||
