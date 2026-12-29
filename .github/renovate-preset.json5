@@ -5,17 +5,16 @@
   $schema: "https://docs.renovatebot.com/renovate-schema.json",
   extends: [
     "config:recommended",
-    // One PR a week with every update in it, majors included, rather than one per
-    // package.
-    "group:all",
     // Actions pinned to a commit, not a tag that can be moved: a workflow that holds
     // an OIDC token can deploy, so a hijacked tag mustn't reach it.
     "helpers:pinGitHubActionDigests",
   ],
 
-  // One batch a week rather than a PR per upstream release.
-  schedule: ["before 6am on monday"],
-  lockFileMaintenance: { enabled: true },
+  // One batch a week rather than a PR per upstream release. All of Monday, as
+  // Mend's hosted runs can come hours apart. Lock file maintenance has a default
+  // schedule of its own (before 4am), which the top-level one doesn't replace.
+  schedule: ["on monday"],
+  lockFileMaintenance: { enabled: true, schedule: ["on monday"] },
 
   // hub.yml (docs/new-project.md in hub) lists images the way a compose file does.
   "docker-compose": {
@@ -23,6 +22,15 @@
   },
 
   packageRules: [
+    // One PR a week for everything but majors, which each get their own, so one that
+    // breaks doesn't hold up the rest. group:allNonMajor would leave out digests and
+    // pins, and open a PR for each.
+    {
+      groupName: "all non-major dependencies",
+      groupSlug: "all-non-major",
+      matchPackageNames: ["*"],
+      matchUpdateTypes: ["minor", "patch", "pin", "pinDigest", "digest"],
+    },
     // Apps call hub's deploy workflow at @main on purpose: it is the box's door, and
     // it changes with the box. Pinning it would freeze each app on an old door.
     {

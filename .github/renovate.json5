@@ -7,6 +7,11 @@
   // pinned NixOS channel, which is how the box gets its security fixes.
   nix: { enabled: true },
 
+  // Lock file maintenance is one PR, and it only automerges if everything in it may,
+  // so Terraform's lock file would hold flake.lock back. Provider updates still come
+  // in the weekly PR.
+  terraform: { lockFileMaintenance: { enabled: false } },
+
   // Merging a flake.lock update switches the box, so let CI gate it. Renovate's own
   // automerge (not the platform's) only merges once every status check has passed,
   // and the `nixos` workflow's `build` runs on flake.lock PRs. No repo setting needed.
