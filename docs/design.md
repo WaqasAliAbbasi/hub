@@ -39,6 +39,8 @@ It fails closed: on any refusal or error the running release keeps serving, or i
 back. A migration isn't undone, so it must suit the release before it too. The failed
 release's last log lines are in `/srv/<app>/failed-release.log`, and a failed deploy
 alerts your phone (`hosts/hub/alerts.nix`). Traefik and Dozzle alert but aren't put back.
+So does `hub-watch`, within two hours, if backups fail or the box isn't running hub's
+`main` (a rewritten history, an unsigned commit, a failed build).
 
 **Generated, not checked.** An app can't send a compose file, only `hub.yml`, which can
 say only safe things (`docs/new-project.md` has the full list). The door writes the rest:
