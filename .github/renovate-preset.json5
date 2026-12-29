@@ -47,9 +47,10 @@
       matchPackageNames: ["*"],
       matchUpdateTypes: ["minor", "patch", "pin", "pinDigest", "digest"],
     },
-    // Everything but majors merges itself once the tests pass, and so deploys.
+    // Everything merges itself once the tests pass, and so deploys. A major that breaks
+    // them stays open.
     {
-      matchUpdateTypes: ["minor", "patch", "pin", "pinDigest", "digest", "lockFileMaintenance"],
+      matchUpdateTypes: ["major", "minor", "patch", "pin", "pinDigest", "digest", "lockFileMaintenance"],
       automerge: true,
     },
     // Apps call hub's deploy workflow at @main on purpose: it is the box's door, and

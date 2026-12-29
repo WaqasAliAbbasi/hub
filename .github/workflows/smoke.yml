@@ -1,0 +1,24 @@
+name: smoke
+
+# Starts Traefik, the socket proxy, Dozzle and FreshRSS and checks they answer. On every
+# PR, not only ones that touch them: Renovate merges once CI passes, and only if some ran.
+on:
+  pull_request:
+  push:
+    branches: [main]
+    paths:
+      - stacks/**
+      - projects/**
+      - bin/smoke-stacks
+      - .github/workflows/smoke.yml
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: bin/smoke-stacks

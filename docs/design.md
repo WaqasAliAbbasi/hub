@@ -134,8 +134,9 @@ newest snapshot.
   hostname. If disko's `mkfs` can't find a `/dev/disk/by-partlabel/…` path, that's
   a race; rerun `bin/install-box` against the installer it left running.
 - **Monthly**: Renovate's PR, and one for each major. Security fixes come when published.
-- **Weekly**: Renovate's `flake.lock` update, which automerges once CI builds. In the apps'
-  repos everything but majors automerges once the tests pass, and deploys.
+- **Weekly**: Renovate's `flake.lock` update. Both merge themselves once CI passes, which
+  deploys; majors of Terraform providers and of hub's own actions don't.
+  `bin/smoke-stacks` is what vouches for the images here.
 
 ## Open
 

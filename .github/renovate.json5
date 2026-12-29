@@ -20,10 +20,11 @@
   // automerge (not the platform's) only merges once every status check has passed,
   // and the `nixos` workflow's `build` runs on flake.lock PRs. No repo setting needed.
   packageRules: [
-    // The shared preset automerges, but CI here only builds the system: it doesn't
-    // run Traefik, FreshRSS or the deploy workflow every app uses. Those stay manual.
+    // The shared preset automerges, and the `smoke` workflow runs the images. Nothing in
+    // CI runs the deploy workflow every app uses, or Terraform: their majors are manual.
     {
-      matchUpdateTypes: ["minor", "patch", "pin", "pinDigest", "digest", "lockFileMaintenance"],
+      matchManagers: ["github-actions", "terraform"],
+      matchUpdateTypes: ["major"],
       automerge: false,
     },
     {
