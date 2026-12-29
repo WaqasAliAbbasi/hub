@@ -64,6 +64,7 @@ let
         preDeploy = app.preDeploy or null;
       }) apps;
       docker = lib.getExe docker;
+      alert = lib.getExe config.hub.alert;
       sops = lib.getExe pkgs.sops;
       restic = lib.getExe pkgs.restic;
       backupEnv = config.sops.secrets.backup_env.path;
