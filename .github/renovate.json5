@@ -16,6 +16,12 @@
   // automerge (not the platform's) only merges once every status check has passed,
   // and the `nixos` workflow's `build` runs on flake.lock PRs. No repo setting needed.
   packageRules: [
+    // The shared preset automerges, but CI here only builds the system: it doesn't
+    // run Traefik, FreshRSS or the deploy workflow every app uses. Those stay manual.
+    {
+      matchUpdateTypes: ["minor", "patch", "pin", "pinDigest", "digest", "lockFileMaintenance"],
+      automerge: false,
+    },
     {
       matchFileNames: ["flake.lock"],
       automerge: true,

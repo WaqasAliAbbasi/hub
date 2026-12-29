@@ -16,6 +16,15 @@
   schedule: ["on monday"],
   lockFileMaintenance: { enabled: true, schedule: ["on monday"] },
 
+  // Renovate's own automerge, not GitHub's: it only merges a PR once every check has
+  // passed, and never one that no CI ran on. It merges on a later run, so it can
+  // take some hours.
+  platformAutomerge: false,
+
+  // Lock file maintenance installs whatever is newest, unless npm itself is told to
+  // wait. The rule below does the same for updates in package.json.
+  npm: { minimumReleaseAge: "3 days", minimumReleaseAgePackageManagerSync: true },
+
   // hub.yml (docs/new-project.md in hub) lists images the way a compose file does.
   "docker-compose": {
     managerFilePatterns: ["/(^|/)hub\\.yml$/"],
@@ -30,6 +39,11 @@
       groupSlug: "all-non-major",
       matchPackageNames: ["*"],
       matchUpdateTypes: ["minor", "patch", "pin", "pinDigest", "digest"],
+    },
+    // Everything but majors merges itself once the tests pass, and so deploys.
+    {
+      matchUpdateTypes: ["minor", "patch", "pin", "pinDigest", "digest", "lockFileMaintenance"],
+      automerge: true,
     },
     // Apps call hub's deploy workflow at @main on purpose: it is the box's door, and
     // it changes with the box. Pinning it would freeze each app on an old door.
@@ -46,10 +60,11 @@
       matchUpdateTypes: ["major"],
       enabled: false,
     },
-    // A hijacked npm release is usually found and pulled within days; don't be
-    // among the first to install one.
+    // A hijacked release is usually found and pulled within days; don't be among the
+    // first to install one.
     {
-      matchDatasources: ["npm"],
+      matchDatasources: ["npm", "crate", "go"],
+      matchUpdateTypes: ["major", "minor", "patch"],
       minimumReleaseAge: "3 days",
     },
   ],
