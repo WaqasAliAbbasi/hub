@@ -10,12 +10,12 @@
     "helpers:pinGitHubActionDigests",
   ],
 
-  // One batch a month, to keep the git history short: all of the 1st (UTC), as Mend's
-  // hosted runs can come hours apart, with no hourly cap on PRs that could push some
-  // to the next month. Lock file maintenance has a default schedule of its own, which
-  // the top-level one doesn't replace.
-  schedule: ["* * 1 * *"],
-  lockFileMaintenance: { enabled: true, schedule: ["* * 1 * *"] },
+  // One batch a month, to keep the git history short: on the 1st to 3rd (UTC), as
+  // Mend's hosted runs can leave a quiet repo alone for days, with no hourly cap on PRs
+  // that could push some to the next month. Lock file maintenance has a default schedule
+  // of its own, which the top-level one doesn't replace.
+  schedule: ["* * 1-3 * *"],
+  lockFileMaintenance: { enabled: true, schedule: ["* * 1-3 * *"] },
   prHourlyLimit: 0,
 
   // Security fixes don't wait for the 1st, but only for packages a repo lists itself:
